@@ -6,12 +6,17 @@
 # For each run of the tray or of `--trace-cycles`: memory and handles at its first and
 # last sample. Growth that keeps going over many captures is a leak; a step up after the
 # first capture or two that then stays flat is not. For the capture windows: how long
-# each took from start until it was on screen, and its memory and GPU memory then.
+# each took from start until it was on screen, and its memory and GPU memory then. For
+# captures started by a tray that logs timing marks: where the time went from the
+# shortcut until the window was on screen.
 
 param([string]$Path = (Join-Path $env:TEMP 'duskshot-perf.log'))
 
 if (-not (Test-Path $Path)) { Write-Error "No log at $Path. Run Duskshot with --trace first."; exit 1 }
-$rows = Import-Csv $Path | ForEach-Object {
+$all = Import-Csv $Path
+# Timing marks (launch, spawned, created, main) have only a time; the rest are samples.
+$marks = $all | Where-Object sample_us -eq '' | ForEach-Object { $_.time_ms = [double]$_.time_ms; $_ }
+$rows = $all | Where-Object sample_us -ne '' | ForEach-Object {
     foreach ($n in 'time_ms','private_kb','working_set_kb','peak_working_set_kb','cpu_ms','handles',
                    'gdi_objects','user_objects','gpu_local_kb','gpu_shared_kb','sample_us') {
         $_.$n = [double]$_.$n
@@ -67,3 +72,54 @@ if ($windows) {
 }
 
 "Cost of sampling: median $(Median ($rows.sample_us)) us, max $(($rows | Measure-Object sample_us -Maximum).Maximum) us per sample"
+
+# Launches the tray timed, split at the points both processes log on the same clock:
+#   to_created  shortcut -> Windows created the process
+#   in_spawn    created -> CreateProcess returned to the tray (antivirus checks of new processes)
+#   to_main     created -> the program's own code started (loading the exe and its libraries)
+#   to_start    main -> the capture began
+#   to_shown    start -> the window was on screen
+# Process ids are reused and the log is never trimmed, so each launch takes the first
+# row of its process at or after its own time (less a little: Windows stamps a new
+# process's creation time with a coarser clock than ours).
+# Rows are looked up by process and event, so a long log stays quick to sum up.
+$byKey = @{}
+foreach ($r in @($marks) + @($rows)) {
+    $key = "$($r.pid)|$($r.event)"
+    if (-not $byKey.ContainsKey($key)) { $byKey[$key] = [System.Collections.Generic.List[object]]::new() }
+    $byKey[$key].Add($r)
+}
+foreach ($k in @($byKey.Keys)) { $byKey[$k] = @($byKey[$k] | Sort-Object time_ms) }
+$after = {
+    param($id, $event, $from)
+    $byKey["$id|$event"] | Where-Object { $_.time_ms -ge $from - 50 } | Select-Object -First 1
+}
+$launches = $marks | Where-Object { $_.role -in 'tray', 'cycles' -and $_.event -like 'launch *' } | ForEach-Object {
+    $child = ($_.event -split ' ')[1]
+    $from = $_.time_ms
+    $spawned = & $after $_.pid "spawned $child" $from
+    $created = & $after $child 'created' $from
+    $main = & $after $child 'main' $from
+    $start = & $after $child 'start' $from
+    $shown = & $after $child 'shown' $from
+    $gap = { param($a, $b) if ($a -and $b) { $b.time_ms - $a.time_ms } }
+    [pscustomobject]@{
+        when       = [DateTimeOffset]::FromUnixTimeMilliseconds($_.time_ms).LocalDateTime
+        pid        = $child
+        to_created = & $gap $_ $created
+        in_spawn   = & $gap $created $spawned
+        to_main    = & $gap $created $main
+        to_start   = & $gap $main $start
+        to_shown   = & $gap $start $shown
+        total_ms   = & $gap $_ $shown
+    }
+}
+if ($launches) {
+    "Launches timed by the tray: $(@($launches).Count) (ms)"
+    $launches | Format-Table -AutoSize
+}
+$failed = $marks | Where-Object event -eq 'launch failed'
+foreach ($f in $failed) {
+    $gave_up = & $after $f.pid 'spawn failed' $f.time_ms
+    "Launch failed at $([DateTimeOffset]::FromUnixTimeMilliseconds($f.time_ms).LocalDateTime), after $(if ($gave_up) { $gave_up.time_ms - $f.time_ms } else { '?' }) ms"
+}

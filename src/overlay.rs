@@ -49,16 +49,11 @@ const HANDLE_SIZE: f32 = 7.0;
 
 /// Where trace lines go: `--trace` writes `duskshot-trace.log` in the temp folder,
 /// the `DUSKSHOT_TRACE` environment variable writes to stderr. `None` = tracing off.
-/// Only builds with the `trace` feature, and debug builds, can trace at all.
 fn trace_sink() -> Option<&'static Mutex<Box<dyn Write + Send>>> {
-    if !cfg!(any(feature = "trace", debug_assertions)) {
-        return None;
-    }
     static SINK: OnceLock<Option<Mutex<Box<dyn Write + Send>>>> = OnceLock::new();
     SINK.get_or_init(|| {
         if std::env::args().any(|a| a == "--trace") {
-            let path = std::env::temp_dir().join("duskshot-trace.log");
-            let file = std::fs::File::create(path).ok()?;
+            let file = open_trace_log()?;
             Some(Mutex::new(Box::new(std::io::LineWriter::new(file)) as Box<dyn Write + Send>))
         } else if std::env::var_os("DUSKSHOT_TRACE").is_some() {
             Some(Mutex::new(Box::new(std::io::stderr()) as Box<dyn Write + Send>))
@@ -67,6 +62,51 @@ fn trace_sink() -> Option<&'static Mutex<Box<dyn Write + Send>>> {
         }
     })
     .as_ref()
+}
+
+/// How large `duskshot-trace.log` grows before it is set aside and a new one started.
+const TRACE_LOG_LIMIT: u64 = 10 << 20;
+/// How many set-aside trace logs are kept, newest first.
+const TRACE_LOGS_KEPT: usize = 5;
+
+/// Open `duskshot-trace.log` in the temp folder to add to. It is appended to, so a slow
+/// capture's lines are still there to send in later. Past `TRACE_LOG_LIMIT` it is renamed
+/// to `duskshot-trace-<time_ms>-<pid>.log`, a name no other process picks, and a new one
+/// is started; the `TRACE_LOGS_KEPT` newest of those are kept. Each capture begins with
+/// a header line that matches it to its rows in `duskshot-perf.log`.
+fn open_trace_log() -> Option<std::fs::File> {
+    let dir = std::env::temp_dir();
+    let path = dir.join("duskshot-trace.log");
+    let now = crate::perf::now_ms();
+    let pid = std::process::id();
+    let mut problem = None;
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > TRACE_LOG_LIMIT) {
+        // If another capture renamed it first, this renames only the new, short log
+        // that one started, so nothing is lost either way.
+        match std::fs::rename(&path, dir.join(format!("duskshot-trace-{now}-{pid}.log"))) {
+            Ok(()) => {
+                // The names start with the time, so they sort oldest first.
+                let mut old: Vec<_> = std::fs::read_dir(&dir)
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| n.starts_with("duskshot-trace-") && n.ends_with(".log"))
+                    .collect();
+                old.sort();
+                for name in old.iter().rev().skip(TRACE_LOGS_KEPT) {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
+            }
+            Err(e) => problem = Some(e),
+        }
+    }
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    if let Some(e) = problem {
+        let _ = writeln!(file, "=== could not set this log aside, so it keeps growing: {e}");
+    }
+    let _ = writeln!(file, "=== pid {pid} at time_ms {now}");
+    Some(file)
 }
 
 /// Record a timing line (startup phases, then one per frame) when tracing is on.

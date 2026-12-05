@@ -80,7 +80,7 @@ write outside their own folder:
 | --- | --- | --- |
 | Settings | `duskshot.toml` beside the exe | Same; falls back to `%APPDATA%\Duskshot` if the folder is read-only |
 | Registry | Never written | Only when you tick these, under `HKCU`: free a Win+ shortcut, start with Windows, list under Explorer's Open with |
-| Logs | None | Only with `--trace` (see [Performance logging](#performance-logging)) |
+| Logs | Only with `--trace` (see [Performance logging](#performance-logging)) | Same |
 
 Neither needs administrator rights. To start the restrictive build with Windows, put a
 shortcut to it in `shell:startup`.
@@ -114,10 +114,13 @@ exe into `target\personal\release`. The exe is self-contained.
 
 ### Performance logging
 
-Personal and debug builds accept:
+Both builds accept these when started (the tray passes them on to every capture):
 
 - `--trace`: logs memory, CPU, handles and GPU memory to `%TEMP%\duskshot-perf.log`,
-  and frame timings to `%TEMP%\duskshot-trace.log`.
+  along with launch timings (shortcut, process created, program started), and frame
+  timings to `%TEMP%\duskshot-trace.log`. Both are added to, never replaced; past 10 MB
+  the trace log is set aside as `duskshot-trace-<time>-<pid>.log`, and the five newest
+  of those are kept.
 - `--trace-cycles <n>`: opens and closes the capture window `n` times, logging each.
 
 `scripts\perf-summary.ps1` summarises the log.

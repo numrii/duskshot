@@ -12,8 +12,8 @@
 //! The tray never asks for GPU memory: it holds no GPU resources, and asking would load
 //! the graphics libraries into it and change what is being measured.
 //!
-//! Only builds with the `trace` feature, and debug builds, can log at all; the
-//! restrictive build writes no diagnostic files. `--trace-cycles N` (see `daemon::cycles`)
+//! Both builds can log, and only do when started with `--trace`, so a slow start can be
+//! measured on the machine where it happens. `--trace-cycles N` (see `daemon::cycles`)
 //! opens and closes the capture window N times for numbers that compare across versions;
 //! `scripts/perf-summary.ps1` sums a log up.
 
@@ -31,11 +31,8 @@ const OPEN_EVERY: Duration = Duration::from_secs(10);
 /// How often the tray samples while idle.
 pub const IDLE_EVERY: Duration = Duration::from_secs(60);
 
-/// True when this run logs resources: `--trace` or `--trace-cycles`, in a build that can.
+/// True when this run logs resources: `--trace` or `--trace-cycles`.
 pub fn enabled() -> bool {
-    if !cfg!(any(feature = "trace", debug_assertions)) {
-        return false;
-    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::args().any(|a| a == "--trace" || a == "--trace-cycles"))
 }
@@ -81,17 +78,60 @@ fn role() -> &'static str {
     })
 }
 
+/// Now, on the `time_ms` clock: milliseconds since 1970.
+pub fn now_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+/// Log a timing mark, labelled `event` (no commas), that happened at `time_ms` (see
+/// `now_ms`). Only the time, process, role and event are filled in, so it costs next to
+/// nothing and can be used where a full sample would get in the way of what it times.
+pub fn mark_at(event: &str, time_ms: u128) {
+    if !enabled() {
+        return;
+    }
+    let Some(sink) = sink() else { return };
+    let line = format!("{time_ms},{},{},{event},,,,,,,,,,\n", std::process::id(), role());
+    let _ = sink.lock().unwrap().write_all(line.as_bytes());
+}
+
+/// Log a timing mark for now (see `mark_at`).
+pub fn mark(event: &str) {
+    mark_at(event, now_ms());
+}
+
+/// When Windows created this process, on the `time_ms` clock. Comparing it with the
+/// `main` mark shows how long Windows took to load the program and the libraries it
+/// starts with, including any antivirus scan that holds the load up.
+pub fn created_ms() -> Option<u128> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    // FILETIME counts 100 ns ticks from 1601; this many milliseconds lie between 1601 and 1970.
+    const TO_UNIX_MS: u128 = 11_644_473_600_000;
+    let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+    let ok = unsafe { GetProcessTimes(GetCurrentProcess(), &mut created, &mut exited, &mut kernel, &mut user) };
+    let ticks = (u128::from(created.dwHighDateTime) << 32) | u128::from(created.dwLowDateTime);
+    (ok != 0).then(|| (ticks / 10_000).saturating_sub(TO_UNIX_MS))
+}
+
 /// Log one sample, labelled `event` (no commas), when logging is on.
 pub fn sample(event: &str) {
     if !enabled() {
         return;
     }
     let Some(sink) = sink() else { return };
+    // The time the sample was asked for, before measuring, so the sample's own cost
+    // falls after it rather than into the phase it ends.
+    let time_ms = now_ms();
     let began = Instant::now();
     let p = process();
-    let (gpu_local, gpu_shared) = if role() == "tray" { (0, 0) } else { gpu_memory() };
+    // The tray holds no GPU resources, and a capture window has none yet before its
+    // graphics are set up: asking would only load the graphics libraries early, into
+    // the start-up being timed.
+    let no_gpu = role() == "tray" || ["start", "captured"].contains(&event);
+    let (gpu_local, gpu_shared) = if no_gpu { (0, 0) } else { gpu_memory() };
     let sample_us = began.elapsed().as_micros();
-    let time_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let line = format!(
         "{time_ms},{},{},{event},{},{},{},{},{},{},{},{},{},{sample_us}\n",
         std::process::id(),

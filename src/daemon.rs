@@ -75,11 +75,12 @@ pub fn run() -> AnyResult<()> {
             if e.state != HotKeyState::Pressed {
                 return;
             }
+            let pressed = crate::perf::now_ms();
             let which = active.lock().unwrap().iter().find(|(h, _)| h.id() == e.id).map(|(_, s)| *s);
             match which {
-                Some(Shortcut::Capture) => start_capture(&overlay),
-                Some(Shortcut::Clipboard) => start_overlay(&overlay, "--clipboard", None),
-                Some(Shortcut::Reopen) => reopen(&overlay),
+                Some(Shortcut::Capture) => start_capture(&overlay, pressed),
+                Some(Shortcut::Clipboard) => start_overlay(&overlay, "--clipboard", None, pressed),
+                Some(Shortcut::Reopen) => reopen(&overlay, pressed),
                 None => {}
             }
         }));
@@ -116,7 +117,7 @@ pub fn run() -> AnyResult<()> {
                 ..
             } = e
             {
-                start_capture(&overlay);
+                start_capture(&overlay, crate::perf::now_ms());
             }
         }));
     }
@@ -124,14 +125,15 @@ pub fn run() -> AnyResult<()> {
         let overlay = overlay.clone();
         MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
             let post = |message| unsafe { PostThreadMessageW(main_thread, message, 0, 0) };
+            let pressed = crate::perf::now_ms();
             if e.id == MENU_CAPTURE {
-                start_capture(&overlay);
+                start_capture(&overlay, pressed);
             } else if e.id == MENU_OPEN {
-                start_overlay(&overlay, "--open", None);
+                start_overlay(&overlay, "--open", None, pressed);
             } else if e.id == MENU_CLIPBOARD {
-                start_overlay(&overlay, "--clipboard", None);
+                start_overlay(&overlay, "--clipboard", None, pressed);
             } else if e.id == MENU_REOPEN {
-                reopen(&overlay);
+                reopen(&overlay, pressed);
             } else if e.id == MENU_SETTINGS {
                 post(WM_OPEN_SETTINGS);
             } else if e.id == MENU_QUIT {
@@ -301,13 +303,14 @@ impl Captures {
 
 type Shared = Arc<Mutex<Captures>>;
 
-/// Launch the overlay to capture the screen, unless one is already on screen.
-fn start_capture(captures: &Shared) {
-    start_overlay(captures, "--capture", None);
+/// Launch the overlay to capture the screen, unless one is already on screen. `pressed`
+/// is when the shortcut, click or menu item that asked for it arrived (see `start_overlay`).
+fn start_capture(captures: &Shared, pressed: u128) {
+    start_overlay(captures, "--capture", None, pressed);
 }
 
 /// Bring back the last capture, if one is kept (Reopen last capture).
-fn reopen(captures: &Shared) {
+fn reopen(captures: &Shared, pressed: u128) {
     let bytes = {
         let mut c = captures.lock().unwrap();
         if let Some(pid) = c.running() {
@@ -317,7 +320,7 @@ fn reopen(captures: &Shared) {
         c.kept.take()
     };
     if let Some(bytes) = bytes {
-        start_overlay(captures, "--reopen", Some(bytes));
+        start_overlay(captures, "--reopen", Some(bytes), pressed);
     }
 }
 
@@ -368,7 +371,9 @@ fn keep_for(captures: &Shared, mut bytes: Vec<u8>, time: Duration) {
 /// Launch the overlay as a child process with `mode` (`--capture`, `--open`,
 /// `--clipboard`, or `--reopen` with the kept capture's `bytes`), unless one is already
 /// on screen: that one is brought to the front. A new capture replaces a kept one.
-fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>) {
+/// `pressed` is when the request arrived, on the `perf::now_ms` clock: with `--trace` it
+/// is logged as the launch's start, so time spent waiting for the lock counts too.
+fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>, pressed: u128) {
     use std::io::{Read, Write};
     use std::process::Stdio;
     let mut c = captures.lock().unwrap();
@@ -381,6 +386,8 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>) {
     if bytes.is_none() {
         c.kept = None;
     }
+    // With `--trace`, time the launch as the tray sees it. An antivirus that checks new
+    // processes holds `spawn` until it is done, so a slow scan shows up here.
     let spawned = std::env::current_exe().and_then(|exe| {
         // Pass our own flags (such as `--trace`) on to the overlay.
         Command::new(exe)
@@ -399,6 +406,8 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>) {
     });
     match spawned {
         Ok(mut child) => {
+            crate::perf::mark_at(&format!("launch {}", child.id()), pressed);
+            crate::perf::mark(&format!("spawned {}", child.id()));
             // Let it take the foreground even if the taskbar gets it first.
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(child.id()) };
             if let (Some(bytes), Some(mut input)) = (bytes, child.stdin.take()) {
@@ -422,6 +431,9 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>) {
             c.child = Some(child);
         }
         Err(e) => {
+            // Logged too, so a launch that never got going still leaves its times.
+            crate::perf::mark_at("launch failed", pressed);
+            crate::perf::mark("spawn failed");
             eprintln!("could not start capture: {e}");
             c.child = None;
         }
@@ -438,7 +450,7 @@ pub fn cycles(n: u32) -> AnyResult<()> {
     let captures: Shared = Arc::default();
     crate::perf::sample("cycles start");
     for i in 1..=n {
-        start_overlay(&captures, "--capture", None);
+        start_overlay(&captures, "--capture", None, crate::perf::now_ms());
         let started = Instant::now();
         while captures.lock().unwrap().running().is_some() {
             if started.elapsed() > Duration::from_secs(30) {

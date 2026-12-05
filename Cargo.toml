@@ -7,18 +7,16 @@ repository = "https://github.com/numrii/duskshot"
 description = "Privacy-first screenshot and annotation tool: clipboard or file, never uploaded"
 
 # Two builds from one source. The default is the restrictive build: settings only
-# beside the exe, no registry writes and no diagnostic log files. The personal build
+# beside the exe and no registry writes. The personal build
 # (`--features personal`) adds the rest. Neither hooks the keyboard or sends key presses:
 # the capture shortcut is always an ordinary registered hotkey.
 [features]
-personal = ["free-shortcut", "appdata-fallback", "trace", "autostart", "open-with"]
+personal = ["free-shortcut", "appdata-fallback", "autostart", "open-with"]
 # A setting that frees a Win+ shortcut Windows keeps for itself (Win+Shift+S), through
 # the current user's DisabledHotkeys registry value, so it can be registered.
 free-shortcut = []
 # Store settings in %APPDATA%\Duskshot when the exe's folder cannot be written.
 appdata-fallback = []
-# `--trace` writes frame timings to duskshot-trace.log in the temp folder.
-trace = []
 # A "Start with Windows" setting, stored in the current user's Run registry key.
 autostart = []
 # A setting that offers Duskshot under Explorer's "Open with" for PNG and JPEG files,
