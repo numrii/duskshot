@@ -236,9 +236,7 @@ impl Default for SaveSettings {
 impl Settings {
     /// Read the settings file, or the defaults if there is none or it cannot be read.
     pub fn load() -> Self {
-        candidates()
-            .into_iter()
-            .find_map(|path| std::fs::read_to_string(path).ok())
+        read_saved(candidates())
             .map(|text| Self::from_toml(&text))
             .unwrap_or_default()
     }
@@ -247,7 +245,7 @@ impl Settings {
     pub fn from_toml(text: &str) -> Self {
         // An older file's `take_over` (from when the personal build used a keyboard
         // hook) is ignored like any unknown key.
-        let mut settings: Self = toml::from_str(text).unwrap_or_default();
+        let mut settings = toml::from_str::<toml::Table>(text).map(Self::readable).unwrap_or_default();
         if !shortcut_valid(&settings.hotkey) {
             settings.hotkey = DEFAULT_HOTKEY.into();
         }
@@ -269,6 +267,37 @@ impl Settings {
         settings
     }
 
+    /// The settings in `table`, leaving out only the values that cannot be read: a
+    /// wrong type or an unknown choice, at the top level or inside a section such as
+    /// `[save]`. Each falls back to its default; the rest are kept.
+    fn readable(table: toml::Table) -> Self {
+        let parse = |t: &toml::Table| toml::Value::Table(t.clone()).try_into::<Self>();
+        if let Ok(settings) = parse(&table) {
+            return settings;
+        }
+        let single = |key: String, value: toml::Value| toml::Table::from_iter([(key, value)]);
+        let mut kept = toml::Table::new();
+        for (key, value) in table {
+            if parse(&single(key.clone(), value.clone())).is_ok() {
+                kept.insert(key, value);
+            } else if let toml::Value::Table(section) = value {
+                let good = section
+                    .into_iter()
+                    .filter(|(k, v)| {
+                        parse(&single(key.clone(), toml::Value::Table(single(k.clone(), v.clone())))).is_ok()
+                    })
+                    .collect();
+                // Only a real section: a setting that is one value, written as a
+                // table (`hotkey = { key = "F9" }`), is left out whole.
+                let good = toml::Value::Table(good);
+                if parse(&single(key.clone(), good.clone())).is_ok() {
+                    kept.insert(key, good);
+                }
+            }
+        }
+        parse(&kept).unwrap_or_default()
+    }
+
     /// Write the settings next to the exe, or (with `appdata-fallback`) to
     /// `%APPDATA%\Duskshot` if that fails.
     /// Returns where they were written.
@@ -279,7 +308,7 @@ impl Settings {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            match std::fs::write(&path, &text) {
+            match write_whole(&path, &text) {
                 Ok(()) => return Ok(path),
                 Err(e) => last_error = Some(e),
             }
@@ -353,7 +382,8 @@ pub const RECENT_FILE: &str = "duskshot-recent.txt";
 
 /// The recently stamped emoji, if any were recorded.
 pub fn load_recent() -> Option<Vec<String>> {
-    let text = candidates().into_iter().find_map(|path| std::fs::read_to_string(path.with_file_name(RECENT_FILE)).ok())?;
+    let paths = candidates().into_iter().map(|path| path.with_file_name(RECENT_FILE)).collect();
+    let text = read_saved(paths)?;
     let list: Vec<String> = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect();
     (!list.is_empty()).then_some(list)
 }
@@ -362,10 +392,54 @@ pub fn load_recent() -> Option<Vec<String>> {
 pub fn store_recent(list: &[String]) {
     let text = list.join("\n");
     for path in candidates() {
-        if std::fs::write(path.with_file_name(RECENT_FILE), &text).is_ok() {
+        if write_whole(&path.with_file_name(RECENT_FILE), &text).is_ok() {
             return;
         }
     }
+}
+
+/// The text of the file in `paths` (in order of preference) that saving last went to.
+/// Saving goes to the first one it can write (see `Settings::store`): so the first,
+/// whenever it can be written to, whatever its date (a file copied there keeps the
+/// one it had). Otherwise it was left where it cannot be written over (beside an exe in
+/// a protected folder, say), and must not hide the newer one saved in its place: the
+/// newest that can be read.
+fn read_saved(paths: Vec<PathBuf>) -> Option<String> {
+    let first = paths.first().filter(|p| std::fs::OpenOptions::new().write(true).open(p).is_ok());
+    first.and_then(|p| std::fs::read_to_string(p).ok()).or_else(|| read_newest(paths))
+}
+
+/// The text of the file in `paths` written last that can be read; one that cannot be
+/// read does not hide the others.
+fn read_newest(paths: Vec<PathBuf>) -> Option<String> {
+    let mut dated: Vec<_> =
+        paths.into_iter().filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok(), path))).collect();
+    // Newest first; a stable sort, so of two written at the same moment the preferred
+    // one (first in `paths`) comes first.
+    dated.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    dated.into_iter().find_map(|(_, path)| std::fs::read_to_string(path).ok())
+}
+
+/// Write `text` to `path` whole: to a file beside it first, which then takes its name,
+/// so a write that fails partway (a full disk, say) leaves the file there as it was.
+/// Where no new file may be made beside it, it is written into, as it always was.
+fn write_whole(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut part = path.as_os_str().to_owned();
+    part.push(".duskshot-part");
+    let part = PathBuf::from(part);
+    let mut file = match std::fs::File::create(&part) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_file() => return std::fs::write(path, text),
+        Err(e) => return Err(e),
+    };
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| std::fs::rename(&part, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
 }
 
 /// Where the settings file may be, in order of preference: next to the exe (portable),
@@ -621,6 +695,72 @@ mod tests {
         assert_eq!(to_hex_alpha(Color32::from_rgb(1, 2, 3)), "#010203");
         assert_eq!(parse_hex("#010203"), Some(Color32::from_rgb(1, 2, 3)));
         assert_eq!(parse_hex("#0102030"), None);
+    }
+
+    #[test]
+    fn a_bad_value_falls_back_alone() {
+        let text = "hotkey = \"Ctrl+F9\"\ntheme = \"blue\"\nkeep_minutes = \"5\"\n\
+                    [save]\nname = \"shot-{counter}\"\njpeg_quality = \"high\"\n\
+                    [frame]\nborder = true\n";
+        let settings = Settings::from_toml(text);
+        // The unreadable ones are defaults; everything else is kept.
+        assert_eq!(settings.theme, ThemeSetting::default());
+        assert_eq!(settings.keep_minutes, 0);
+        assert_eq!(settings.save.jpeg_quality, crate::save::QUALITY_HIGH);
+        assert_eq!(settings.hotkey, "Ctrl+F9");
+        assert_eq!(settings.save.name, "shot-{counter}");
+        assert!(settings.frame.border);
+        // A setting written as a table, or as a section, is left out alone too.
+        for text in ["swatches = [\"#010203\", \"#010203\", \"#010203\", \"#010203\"]\nhotkey = { key = \"F9\" }\n",
+                     "swatches = [\"#010203\", \"#010203\", \"#010203\", \"#010203\"]\n[theme]\nname = \"x\"\n"] {
+            let settings = Settings::from_toml(text);
+            assert_eq!(settings.swatches[0], "#010203", "{text}");
+            assert_eq!((settings.hotkey.as_str(), settings.theme), (DEFAULT_HOTKEY, ThemeSetting::default()), "{text}");
+        }
+        // Not TOML at all: the defaults.
+        assert_eq!(Settings::from_toml("hotkey = "), Settings::default());
+    }
+
+    #[test]
+    fn the_newest_settings_file_is_read() {
+        let dir = std::env::temp_dir().join(format!("duskshot-newest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (old, new, missing) = (dir.join("a.toml"), dir.join("b.toml"), dir.join("c.toml"));
+        std::fs::write(&old, "old").unwrap();
+        std::fs::File::options().write(true).open(&old).unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+        std::fs::write(&new, "new").unwrap();
+        let read = |paths: &[&PathBuf]| read_newest(paths.iter().map(|p| (*p).clone()).collect());
+        assert_eq!(read(&[&old, &new, &missing]).as_deref(), Some("new"));
+        assert_eq!(read(&[&missing, &old]).as_deref(), Some("old"));
+        // The newest cannot be read (here a folder by that name): the next one is read.
+        let unreadable = dir.join("d.toml");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        assert_eq!(read(&[&unreadable, &old]).as_deref(), Some("old"));
+        assert_eq!(read(&[&missing]), None);
+        // The preferred file is read whenever it can be written to (saving goes there),
+        // even when older; once it cannot, the newest is.
+        let saved = |paths: &[&PathBuf]| read_saved(paths.iter().map(|p| (*p).clone()).collect());
+        assert_eq!(saved(&[&old, &new]).as_deref(), Some("old"));
+        assert_eq!(saved(&[&missing, &old]).as_deref(), Some("old"));
+        let mut readonly = std::fs::metadata(&old).unwrap().permissions();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&old, readonly.clone()).unwrap();
+        assert_eq!(saved(&[&old, &new]).as_deref(), Some("new"));
+        // Written whole, leaving nothing beside it; a file that cannot be written over
+        // is left as it was.
+        write_whole(&new, "newer").unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "newer");
+        assert!(write_whole(&old, "changed").is_err());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+        write_whole(&missing, "made").unwrap();
+        assert_eq!(std::fs::read_to_string(&missing).unwrap(), "made");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 4, "{names:?}"); // a, b, c and d: no part file
+        #[allow(clippy::permissions_set_readonly_false)] // Windows only: just the read-only flag
+        readonly.set_readonly(false);
+        std::fs::set_permissions(&old, readonly).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

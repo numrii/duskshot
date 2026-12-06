@@ -23,7 +23,8 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, KillTimer, SetForegroundWindow, SetTimer, SetWindowPos,
-    HWND_TOPMOST, WM_MOUSEFIRST, WM_MOUSELAST, WM_MOUSEMOVE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
+    HWND_TOPMOST, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+    WM_PAINT, WM_TIMER,
 };
 
 use winit::event_loop::{DeviceEvents, EventLoop};
@@ -179,6 +180,13 @@ pub fn run(source: Source) -> AnyResult<()> {
     // egui takes points; `cover_desktop` corrects any rounding or mixed-DPI mismatch.
     let b = desktop.bounds;
     let scale = unsafe { GetDpiForSystem() } as f32 / 96.0;
+    trace(&format!(
+        "scaling requested: {}x{} at {},{} pixels as points at the system scale {scale}",
+        b.right - b.left,
+        b.bottom - b.top,
+        b.left,
+        b.top
+    ));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_decorations(false)
@@ -685,10 +693,13 @@ unsafe extern "system" fn pump_guard(
                 return 0;
             }
             // Clicks and wheel turns must act at the true cursor position, so deliver
-            // any held-back move first. Their lparam carries the same client coordinates.
+            // any held-back move first. A button message's lparam is the pointer's
+            // position in the same client coordinates, so the move goes there; a wheel
+            // message's is in screen coordinates, so the move keeps its own.
             WM_MOUSEFIRST..=WM_MOUSELAST => {
-                if let Some((w, _)) = PENDING.take() {
-                    DefSubclassProc(hwnd, WM_MOUSEMOVE, w, lparam);
+                if let Some((w, l)) = PENDING.take() {
+                    let at = if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) { l } else { lparam };
+                    DefSubclassProc(hwnd, WM_MOUSEMOVE, w, at);
                 }
             }
             WM_NCDESTROY => {
@@ -1313,6 +1324,8 @@ struct Overlay {
     blur_layers: HashMap<u64, (egui::TextureHandle, Rect)>,
 
     error: Option<String>,
+    /// The last scaling line `--trace` logged (see `trace_scaling`).
+    scaling_seen: String,
 }
 
 /// Text or QR codes read from the region, shown in a panel for copying.
@@ -1505,6 +1518,7 @@ impl Overlay {
             layers: HashMap::new(),
             blur_layers: HashMap::new(),
             error: None,
+            scaling_seen: String::new(),
         }
     }
 
@@ -1538,7 +1552,81 @@ impl Overlay {
         if let Some(hwnd) = overlay.hwnd {
             unsafe { SetForegroundWindow(hwnd) };
         }
+        overlay.trace_monitor_scaling();
         overlay
+    }
+
+    /// With `--trace`: each captured monitor's place, size and display scaling.
+    fn trace_monitor_scaling(&self) {
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+        use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        if trace_sink().is_none() || self.desktop.opened.is_some() {
+            return;
+        }
+        let b = self.desktop.bounds;
+        let monitors: Vec<String> = self
+            .desktop
+            .monitors
+            .iter()
+            .map(|m| {
+                let centre = POINT { x: b.left + m.center().x as i32, y: b.top + m.center().y as i32 };
+                let (mut dpi, mut _y) = (0, 0);
+                unsafe { GetDpiForMonitor(MonitorFromPoint(centre, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi, &mut _y) };
+                format!("{}x{} at {},{} dpi {dpi}", m.width(), m.height(), b.left + m.min.x as i32, b.top + m.min.y as i32)
+            })
+            .collect();
+        trace(&format!("scaling monitors: {}", monitors.join("; ")));
+    }
+
+    /// With `--trace`: how the window, and the frame drawn into it, are scaled. Logged
+    /// at the first frame and whenever it changes. A preview that looks blurry while
+    /// the copied or saved capture is sharp means the frame is drawn at another size
+    /// than the window and stretched to fit: then `drawn` (egui's screen in pixels)
+    /// differs from `client` (the window's inside as Windows has it), marked MISMATCH.
+    /// DPI-MISMATCH marks egui drawing at another scale than the window's DPI (a DPI
+    /// change it has not caught up with). Monitors with different display scaling are
+    /// where either can happen. Neither sees the size the GPU's frame buffer was set
+    /// up at: no marker does not rule out that being stale. A capture's last scaling
+    /// line is the state that held. On a frame where the window had to be moved back
+    /// into place (`moved`), egui has not seen its new size yet: the line is marked
+    /// MOVED instead, and a capture whose lines all say MOVED never settled.
+    fn trace_scaling(&mut self, ctx: &egui::Context, moved: bool) {
+        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+        let (true, Some(hwnd)) = (trace_sink().is_some(), self.hwnd) else { return };
+        let ppp = ctx.pixels_per_point();
+        let (native, inner) = ctx.input(|i| (i.viewport().native_pixels_per_point, i.viewport().inner_rect));
+        let screen = ctx.viewport_rect();
+        let (mut window, mut client): (RECT, RECT) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        let dpi = unsafe {
+            GetWindowRect(hwnd, &mut window);
+            GetClientRect(hwnd, &mut client);
+            GetDpiForWindow(hwnd)
+        };
+        let drawn = screen.size() * ppp;
+        let client_size = vec2((client.right - client.left) as f32, (client.bottom - client.top) as f32);
+        let mismatch = !moved && (drawn - client_size).abs().max_elem() > 0.5;
+        let dpi_mismatch = !moved && native.is_some_and(|n| (n * 96.0 - dpi as f32).abs() > 0.5);
+        let line = format!(
+            "scaling ppp={ppp} native={} window_dpi={dpi} drawn={:.1}x{:.1} egui_inner={} client={}x{} window={}x{} at {},{}{}{}{}",
+            native.map_or("?".to_owned(), |n| n.to_string()),
+            drawn.x,
+            drawn.y,
+            inner.map_or("?".to_owned(), |r| format!("{:.1}x{:.1} at {:.1},{:.1}", r.width() * ppp, r.height() * ppp, r.min.x * ppp, r.min.y * ppp)),
+            client.right - client.left,
+            client.bottom - client.top,
+            window.right - window.left,
+            window.bottom - window.top,
+            window.left,
+            window.top,
+            if mismatch { " MISMATCH" } else { "" },
+            if dpi_mismatch { " DPI-MISMATCH" } else { "" },
+            if moved { " MOVED" } else { "" },
+        );
+        if line != self.scaling_seen {
+            trace(&line);
+            self.scaling_seen = line;
+        }
     }
 
     /// Take the keyboard back while the overlay is opening, if something else took it.
@@ -3559,9 +3647,11 @@ impl eframe::App for Overlay {
         if self.hwnd.is_none() {
             self.hwnd = hwnd_of(frame);
         }
-        if self.cover_desktop(false) {
+        let moved = self.cover_desktop(false);
+        if moved {
             ctx.request_repaint(); // check again next frame that the move stuck
         }
+        self.trace_scaling(&ctx, moved);
         self.claim_focus(&ctx);
         if crate::perf::frame(&ctx) {
             self.leave(&ctx); // `--trace-cycles`: shown, measured, done

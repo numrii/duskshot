@@ -140,7 +140,14 @@ Both builds accept these when started (the tray passes them on to every capture)
 
 - `--trace`: logs memory, CPU, handles and GPU memory to `%TEMP%\duskshot-perf.log`,
   along with launch timings (shortcut, process created, program started), and frame
-  timings to `%TEMP%\duskshot-trace.log`. Both are added to, never replaced; past 10 MB
+  timings to `%TEMP%\duskshot-trace.log`. The trace log also has `scaling` lines: each
+  monitor's display scaling, and the capture window's size against the size its frame
+  is drawn at, marked `MISMATCH` when they differ (which shows as a blurry preview), and
+  `DPI-MISMATCH` when the frame is drawn at another scale than the window's. A
+  capture's last `scaling` line is the state that held; `MOVED` marks a frame on which
+  the window had to be put back in place, and a capture with only those never settled. Neither marker sees the GPU's
+  frame buffer, so a blurry preview without one still leaves that as a cause.
+  Both logs are added to, never replaced; past 10 MB
   the trace log is set aside as `duskshot-trace-<time>-<pid>.log`, and the five newest
   of those are kept.
 - `--trace-cycles <n>`: opens and closes the capture window `n` times, logging each.

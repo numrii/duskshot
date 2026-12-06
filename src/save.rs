@@ -268,13 +268,172 @@ pub fn final_path(path: &Path, format: Format) -> PathBuf {
     path
 }
 
+/// What a file is written as before it takes its place (see [`write`]).
+const PART: &str = ".duskshot-part";
+/// What the file it replaces is moved aside as while that happens (see `put_in_place`).
+const OLD: &str = ".duskshot-old";
+/// How old a `PART` file must be before `tidy` takes it for one a save left behind.
+const STALE: std::time::Duration = std::time::Duration::from_secs(600);
+
 /// Write `img` to `path` in `format`, at [`final_path`]. Returns the path actually
-/// written.
+/// written. The file is written beside it under another name first and only then
+/// moved into place, so a save that fails (a full disk, say) never leaves a file cut
+/// short, nor destroys the one it was to replace. Where that cannot be done (see
+/// `put_in_place`, and a folder that takes no new files), the file already there is
+/// written into, as saving always did.
 pub fn write(img: &RgbaImage, path: &Path, format: Format, quality: u8) -> AnyResult<PathBuf> {
     let path = final_path(path, format);
-    let file = std::io::BufWriter::new(std::fs::File::create(&path)?);
+    let written = write_to(img, &path, format, quality);
+    // Listing a big folder on a network share can take a while: not on the UI thread.
+    // Tests wait for it, to see what it did.
+    if let Some(dir) = path.parent().map(Path::to_path_buf) {
+        if cfg!(test) {
+            tidy(&dir);
+        } else {
+            std::thread::spawn(move || tidy(&dir));
+        }
+    }
+    written.map(|()| path)
+}
+
+/// [`write`] once `path` has its extension.
+fn write_to(img: &RgbaImage, path: &Path, format: Format, quality: u8) -> AnyResult<()> {
+    let (part, old) = (beside(path, PART), beside(path, OLD));
+    // Whatever an earlier save to this name left is overwritten by this one. So an
+    // `OLD` file beside a `PART` file always means a `PART` file written in full (see
+    // `tidy`).
+    let _ = std::fs::remove_file(&old);
+    let file = match std::fs::File::create(&part) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && path.is_file() => {
+            return encode(img, std::fs::File::create(path)?, format, quality);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = encode(img, file, format, quality) {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    let placed = put_in_place(&part, path);
+    // Already gone if it was moved into place; still there after a failure or a copy.
+    // Kept only if the old file is moved aside and could not be put back: then it is
+    // all there is of either, and `tidy` gives it the name.
+    if path.exists() || !old.exists() {
+        let _ = std::fs::remove_file(&part);
+    }
+    Ok(placed?)
+}
+
+/// `path` with `suffix` added to its file name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+/// Clear up what saves in `dir` left behind. A file moved aside (`OLD`) is only ever
+/// needed while its save is under way, and is deleted, except in one case: a save cut
+/// off (by a crash, a killed process or a power cut) between moving the old file aside
+/// and giving the new one its name. Then the name is free and the new file, written
+/// in full by then, is still there (`PART`): it gets the name, as the save meant. A
+/// `PART` file on its own is deleted once it is too old (`STALE`) to be a save still
+/// under way.
+fn tidy(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let names: Vec<String> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+    for base in names.iter().filter_map(|n| n.strip_suffix(OLD)).filter(|b| !b.is_empty()) {
+        let (base, old, part) = (dir.join(base), dir.join(format!("{base}{OLD}")), dir.join(format!("{base}{PART}")));
+        if !base.exists() && part.exists() {
+            let _ = std::fs::rename(&part, &base);
+        }
+        // Kept while the name is still free and nothing could take it, for next time.
+        if base.exists() || !part.exists() {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    for name in names.iter().filter_map(|n| n.strip_suffix(PART)) {
+        let part = dir.join(format!("{name}{PART}"));
+        let age = std::fs::metadata(&part).and_then(|m| m.modified()).map(|t| t.elapsed().unwrap_or_default());
+        if age.is_ok_and(|age| age > STALE) && !dir.join(format!("{name}{OLD}")).exists() {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+}
+
+/// Move the finished file `part` to `path`. A file already at `path` is replaced the
+/// way Windows replaces a document (`ReplaceFileW`): the file there keeps its creation
+/// date, permissions and other data of its own, and only its contents change. Where
+/// that is not supported, it is replaced by name instead. It is written into instead,
+/// as saving always did, when it has other names (a link, which replacing it would
+/// leave as it was) and when it may be written to but not moved (open in a program
+/// that does not let it be deleted, say).
+fn put_in_place(part: &Path, path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, ERROR_UNABLE_TO_REMOVE_REPLACED};
+    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
+    if linked(path) {
+        return copy_into(part, path);
+    }
+    if !path.exists() {
+        return std::fs::rename(part, path);
+    }
+    // Named, so that a file moved aside and never put back can be found (see `tidy`).
+    // None is there yet (see `write_to`).
+    let old = beside(path, OLD);
+    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (target, source, backup) = (wide(path), wide(part), wide(&old));
+    let replaced = unsafe {
+        ReplaceFileW(target.as_ptr(), source.as_ptr(), backup.as_ptr(), REPLACEFILE_IGNORE_MERGE_ERRORS, std::ptr::null(), std::ptr::null())
+    };
+    let result = if replaced != 0 {
+        Ok(())
+    } else {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error().map(|e| e as u32) {
+            // Not allowed, or in use, in ways that may still let it be written to. If
+            // that is refused too (a read-only file), nothing has changed.
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_UNABLE_TO_REMOVE_REPLACED) => copy_into(part, path),
+            // Anything else: a network share or file system that cannot replace files
+            // this way, or the new file not getting the name once the old one was moved
+            // aside. Replace it by name.
+            _ => std::fs::rename(part, path),
+        }
+    };
+    if result.is_ok() {
+        let _ = std::fs::remove_file(&old);
+    } else if !path.exists() {
+        // Moved aside, and nothing took its place: put it back.
+        let _ = std::fs::rename(&old, path);
+    }
+    result
+}
+
+/// Whether `path` is a link, or one of several names (hard links) of one file.
+fn linked(path: &Path) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return true;
+    }
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    (unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) }) != 0 && info.nNumberOfLinks > 1
+}
+
+/// Write the finished file `part` into the file at `path` (through a link), as saving
+/// always did. Only a failure partway leaves that file cut short.
+fn copy_into(part: &Path, path: &Path) -> std::io::Result<()> {
+    let mut from = std::fs::File::open(part)?;
+    let mut to = std::fs::File::create(path)?;
+    std::io::copy(&mut from, &mut to)?;
+    to.sync_all()
+}
+
+/// Write `img` to `file` in `format`, all of it on disk before this returns.
+fn encode(img: &RgbaImage, file: std::fs::File, format: Format, quality: u8) -> AnyResult<()> {
+    let mut file = std::io::BufWriter::new(file);
     match format {
-        Format::Png => img.write_with_encoder(image::codecs::png::PngEncoder::new(file))?,
+        Format::Png => img.write_with_encoder(image::codecs::png::PngEncoder::new(&mut file))?,
         Format::Jpeg => {
             // JPEG has no transparency: areas outside every monitor become white.
             let rgb = image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
@@ -282,11 +441,13 @@ pub fn write(img: &RgbaImage, path: &Path, format: Format, quality: u8) -> AnyRe
                 let blend = |c: u8| ((u32::from(c) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8;
                 image::Rgb([blend(r), blend(g), blend(b)])
             });
-            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality.clamp(1, 100));
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality.clamp(1, 100));
             rgb.write_with_encoder(encoder)?;
         }
     }
-    Ok(path)
+    // Flushed and synced here, where a failure is an error, not in a silent drop.
+    file.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;
+    Ok(())
 }
 
 
@@ -382,6 +543,85 @@ mod tests {
         let png = write(&img, &dir.join("a.png"), Format::Png, 90).unwrap();
         let back = image::open(&png).unwrap().to_rgba8();
         assert_eq!(back, img); // lossless, keeps transparency
+        // Saving again replaces its contents but keeps the file itself, with what is
+        // its own (here a named stream, which replacing it by name would lose), and
+        // leaves nothing else behind.
+        std::fs::write(&png, b"old").unwrap();
+        let stream = dir.join("a.png:duskshot-test");
+        std::fs::write(&stream, b"kept").unwrap();
+        write(&img, &png, Format::Png, 90).unwrap();
+        assert_eq!(image::open(&png).unwrap().to_rgba8(), img);
+        assert_eq!(std::fs::read(&stream).unwrap(), b"kept");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Where it cannot be replaced (read-only), the old file stays as it was.
+        let mut readonly = std::fs::metadata(&png).unwrap().permissions();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&png, readonly.clone()).unwrap();
+        let before = std::fs::read(&png).unwrap();
+        assert!(write(&img, &png, Format::Jpeg, 90).is_ok_and(|p| p != png)); // .png.jpg: a new file
+        assert!(write(&RgbaImage::new(3, 3), &png, Format::Png, 90).is_err());
+        assert_eq!(std::fs::read(&png).unwrap(), before);
+        #[allow(clippy::permissions_set_readonly_false)] // Windows only: just the read-only flag
+        readonly.set_readonly(false);
+        std::fs::set_permissions(&png, readonly).unwrap();
+        std::fs::remove_file(dir.join("a.png.jpg")).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A file with another name (a hard link) is written into, so both names show it.
+        let other = dir.join("other.png");
+        std::fs::hard_link(&png, &other).unwrap();
+        let small = RgbaImage::from_pixel(3, 3, image::Rgba([0, 0, 255, 255]));
+        write(&small, &png, Format::Png, 90).unwrap();
+        assert_eq!(image::open(&other).unwrap().to_rgba8(), small);
+        std::fs::remove_file(&other).unwrap();
+        // A symbolic link is written through, and stays a link. Only where this user
+        // may make links (Developer Mode or an administrator).
+        let link = dir.join("link.png");
+        if std::os::windows::fs::symlink_file(&png, &link).is_ok() {
+            write(&img, &link, Format::Png, 90).unwrap();
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            assert_eq!(image::open(&png).unwrap().to_rgba8(), img);
+            std::fs::remove_file(&link).unwrap();
+        } else {
+            eprintln!("symbolic links not allowed here: not tested");
+        }
+        // Open in a program that lets it be written to but not deleted: written into.
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+            let _held = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ_WRITE).open(&png).unwrap();
+            write(&img, &png, Format::Png, 90).unwrap();
+        }
+        assert_eq!(image::open(&png).unwrap().to_rgba8(), img);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // Left behind by saves. Cut off once the old file was moved aside: the new one,
+        // written in full, gets the name, even if it is old by now.
+        let old_by_now = |p: &Path| {
+            std::fs::File::options().write(true).open(p).unwrap()
+                .set_modified(std::time::SystemTime::now() - 2 * STALE).unwrap();
+        };
+        std::fs::write(dir.join("cut.png.duskshot-part"), b"new").unwrap();
+        old_by_now(&dir.join("cut.png.duskshot-part"));
+        std::fs::write(dir.join("cut.png.duskshot-old"), b"old").unwrap();
+        // Not cut off, only not deleted: deleted, never put back where it was, whether
+        // the name is free (the file deleted since) or taken.
+        std::fs::write(dir.join("deleted.png.duskshot-old"), b"deleted").unwrap();
+        std::fs::write(dir.join("b.png"), b"b").unwrap();
+        std::fs::write(dir.join("b.png.duskshot-old"), b"older b").unwrap();
+        // A part file on its own: deleted once old, kept while it may still be being
+        // written.
+        let (stale, fresh) = (dir.join("s.png.duskshot-part"), dir.join("f.png.duskshot-part"));
+        std::fs::write(&stale, b"").unwrap();
+        old_by_now(&stale);
+        std::fs::write(&fresh, b"").unwrap();
+        write(&img, &png, Format::Png, 90).unwrap();
+        assert_eq!(std::fs::read(dir.join("cut.png")).unwrap(), b"new");
+        assert!(!dir.join("deleted.png").exists());
+        assert_eq!(std::fs::read(dir.join("b.png")).unwrap(), b"b");
+        assert!(!stale.exists() && fresh.exists());
+        for name in ["cut.png", "b.png", "f.png.duskshot-part"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
         // Wrong extension is corrected; transparency becomes white.
         let jpg = write(&img, &dir.join("b.png"), Format::Jpeg, 90).unwrap();

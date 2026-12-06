@@ -346,10 +346,33 @@ fn keep(captures: &Shared, bytes: Vec<u8>) {
     keep_for(captures, bytes, Duration::from_secs(u64::from(minutes) * 60));
 }
 
+/// Keep `bytes` again: taken out to reopen, but not reopened. Only for the time they
+/// had left until `expires`, so handing them back never makes them last longer, and
+/// not if a newer capture is kept by now or Reopen last capture was switched off.
+fn keep_again(captures: &Shared, bytes: Vec<u8>, expires: Option<Instant>) {
+    if Settings::load().keep_minutes > 0 {
+        keep_left(captures, bytes, expires);
+    }
+}
+
+/// `keep_again` once Reopen last capture is known to be on.
+fn keep_left(captures: &Shared, bytes: Vec<u8>, expires: Option<Instant>) {
+    let left = expires.map_or(Duration::ZERO, |e| e.saturating_duration_since(Instant::now()));
+    // Checked and kept under one lock, so a capture kept in between is never replaced.
+    let c = captures.lock().unwrap();
+    if !left.is_zero() && c.kept.is_none() {
+        keep_locked(captures, c, bytes, left);
+    }
+}
+
 /// Keep `bytes` for `time`, replacing any capture kept before.
-fn keep_for(captures: &Shared, mut bytes: Vec<u8>, time: Duration) {
+fn keep_for(captures: &Shared, bytes: Vec<u8>, time: Duration) {
+    keep_locked(captures, captures.lock().unwrap(), bytes, time);
+}
+
+/// `keep_for` with `captures` already locked (`c`).
+fn keep_locked(captures: &Shared, mut c: std::sync::MutexGuard<'_, Captures>, mut bytes: Vec<u8>, time: Duration) {
     bytes.shrink_to_fit();
-    let mut c = captures.lock().unwrap();
     c.kept = Some(bytes);
     c.expires = Some(Instant::now() + time);
     // One thread waits for whichever capture is kept now, however many come and go:
@@ -391,13 +414,17 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>, pressed:
     let mut c = captures.lock().unwrap();
     if let Some(pid) = c.running() {
         // Already on screen: bring it to the front, in case a second click on the tray
-        // icon took the keyboard from it.
+        // icon took the keyboard from it. A kept capture taken out to reopen is kept
+        // again (see `keep_again`, which takes the lock).
         bring_forward(pid);
+        let expires = c.expires;
+        drop(c);
+        if let Some(bytes) = bytes {
+            keep_again(captures, bytes, expires);
+        }
         return;
     }
-    if bytes.is_none() {
-        c.kept = None;
-    }
+    let reopening = bytes.is_some();
     // The `prestart` build hands the request to the process waiting for it, if it is
     // still there; it gets the mode as one line on its standard input.
     #[cfg(feature = "prestart")]
@@ -418,6 +445,10 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>, pressed:
     };
     match spawned {
         Ok(mut child) => {
+            // Only once the new one is under way, so a launch that fails loses nothing.
+            if !reopening {
+                c.kept = None;
+            }
             crate::perf::mark_at(&format!("launch {}", child.id()), pressed);
             if !was_warm {
                 crate::perf::mark(&format!("spawned {}", child.id()));
@@ -453,6 +484,12 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>, pressed:
             crate::perf::mark("spawn failed");
             eprintln!("could not start capture: {e}");
             c.child = None;
+            // The capture it was to reopen stays kept, for another try.
+            let expires = c.expires;
+            drop(c);
+            if let Some(bytes) = bytes {
+                keep_again(captures, bytes, expires);
+            }
         }
     }
 }
@@ -647,6 +684,30 @@ mod tests {
         keep_for(&captures, vec![2], Duration::from_millis(50));
         wait(150);
         assert_eq!(captures.lock().unwrap().kept, None);
+    }
+
+    #[test]
+    fn a_capture_handed_back_keeps_only_the_time_it_had_left() {
+        let captures: Shared = Arc::default();
+        // As if reopening it failed with half a second of its time left. Long enough
+        // that the test thread running late cannot use it up before the check.
+        keep_left(&captures, vec![1], Some(Instant::now() + Duration::from_millis(500)));
+        assert_eq!(captures.lock().unwrap().kept, Some(vec![1]));
+        // Let go when that runs out, not after a fresh keep time.
+        let expires = captures.lock().unwrap().expires.unwrap();
+        assert!(expires <= Instant::now() + Duration::from_millis(500));
+        wait(1500);
+        assert_eq!(captures.lock().unwrap().kept, None);
+        // Out of time already: not kept at all.
+        keep_left(&captures, vec![1], Some(expires));
+        assert_eq!(captures.lock().unwrap().kept, None);
+        keep_left(&captures, vec![1], None);
+        assert_eq!(captures.lock().unwrap().kept, None);
+        // A newer capture is never replaced by one handed back.
+        keep_for(&captures, vec![2], Duration::from_secs(60));
+        keep_left(&captures, vec![1], Some(Instant::now() + Duration::from_secs(60)));
+        assert_eq!(captures.lock().unwrap().kept, Some(vec![2]));
+        captures.lock().unwrap().kept = None;
     }
 
     #[test]
