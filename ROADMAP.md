@@ -43,6 +43,30 @@ annotations):
   Optional extras are trimming and drawing static annotations onto every frame. The
   restrictive build might leave recording out.
 
+If video recording is reconsidered (looked into in December 2026): it shares the capture
+loop and the recording flow above, so GIF and video together are roughly four weeks;
+video alone without audio or trimming is roughly two and a half to three and a half.
+
+- Encoding: Windows' own Media Foundation (`IMFSinkWriter`, H.264 in MP4, using the
+  graphics card's encoder where there is one). No new crate, only the `windows`
+  crate's `Win32_Media_MediaFoundation` feature, and no licence to add: x264 and ffmpeg
+  are GPL or LGPL and large, openh264's patent licence covers only Cisco's binary,
+  which would have to be downloaded, and rav1e is too slow to record live. Windows "N"
+  editions lack Media Foundation without the Media Feature Pack, which needs a clear
+  message.
+- Memory, not disk: compressed H.264 is about 5–20 MB a minute, so the sink writer can
+  write to an in-memory stream that is saved only on stop. No temp file, and longer
+  recordings than GIF allows.
+- Frame rate: 30–60 fps needs frames passed from the desktop duplication to the encoder
+  on the graphics card (a DXGI device manager), not copied through the CPU as the GIF
+  path can. This is the main new risk. The cursor is drawn into each frame (`cursor`
+  already finds it).
+- Audio: system sound (WASAPI loopback) and the microphone are about a week each.
+  Recording the microphone is a privacy decision of its own: off by default, or left
+  out.
+- Trimming is harder than for GIF: an exact cut means decoding and encoding again;
+  cutting at keyframes only is cheaper but less exact. Roughly one to two weeks.
+
 ## Done
 
 - Version 1.7.0:
