@@ -205,3 +205,10 @@ and keyboard-ready separately, to see whether this saves time or just moves the 
   process) and `perf-summary.ps1` splits each launch into shortcut → created, time held
   in `spawn`, created → `main`, `main` → start and start → shown. The trace log is
   appended; past 10 MB it is set aside as `duskshot-trace-<time>-<pid>.log` (five kept).
+- Pre-started process, to compare: build with `--features prestart` (into
+  `target\prestart`). The tray keeps a `--wait` process ready and sends it the mode on
+  standard input. In the perf summary those launches show `warm`, with `to_go`
+  (shortcut → process got the request) in place of created and `main`. First test on
+  the personal PC (`--trace-cycles 3`): warm 360 ms against 385-437 ms cold, so it
+  saves the ~10 ms to `main` plus some cold-start work. The real test is whether it
+  removes the 10 s on the work PC.

@@ -22,6 +22,10 @@ autostart = []
 # A setting that offers Duskshot under Explorer's "Open with" for PNG and JPEG files,
 # stored under the current user's HKCU\Software\Classes registry key.
 open-with = []
+# The tray keeps one capture process started and waiting (no window, a few MB) and
+# hands it the next capture, so starting the process is not on the path from shortcut
+# to window. An experiment for slow starts caused by antivirus checks of new processes.
+prestart = []
 
 [dependencies]
 arboard = "3.7.0"

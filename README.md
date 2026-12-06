@@ -112,6 +112,28 @@ cargo build --release --locked --features personal --target-dir target/personal
 The first builds the restrictive exe into `target\release`, the second the personal
 exe into `target\personal\release`. The exe is self-contained.
 
+#### Build options
+
+Cargo features, added with `--features` (several separated by commas):
+
+| Feature | What it adds |
+|---|---|
+| `personal` | All four below: the personal build |
+| `free-shortcut` | A setting that frees a Win+ shortcut Windows keeps for itself (Win+Shift+S), through the current user's `DisabledHotkeys` registry value |
+| `appdata-fallback` | Settings stored in `%APPDATA%\Duskshot` when the exe's folder cannot be written |
+| `autostart` | A "Start with Windows" setting, in the current user's `Run` registry key |
+| `open-with` | A setting that offers Duskshot under Explorer's "Open with" for PNG and JPEG files |
+| `prestart` | Experimental, in no release. The tray keeps one capture process started and waiting with no window (a few MB) and hands it the next capture, then starts a new one once that capture closes. Starting the process, and any antivirus check of it, then happens before the shortcut is pressed. |
+
+For example, the restrictive build with `prestart`, kept apart from the normal one:
+
+```
+cargo build --release --locked --features prestart --target-dir target/prestart
+```
+
+With `--trace`, the launch table from `scripts\perf-summary.ps1` marks captures handed
+to a waiting process as `warm`.
+
 ### Performance logging
 
 Both builds accept these when started (the tray passes them on to every capture):

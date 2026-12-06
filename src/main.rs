@@ -66,7 +66,30 @@ fn main() -> AnyResult<()> {
         perf::mark_at("main", main_ms);
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[allow(unused_mut)]
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--wait` (the `prestart` build): started ahead of time by the tray, wait here
+    // until it sends the mode to start in, one line on standard input. Ending input
+    // without one (the tray quit) ends this process.
+    #[cfg(feature = "prestart")]
+    if args.iter().any(|a| a == "--wait") {
+        // Windows shows the busy "app starting" pointer for a new program until it
+        // checks its message queue or two seconds pass. Check it once now, so waiting
+        // here does not show as busy.
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_NOREMOVE};
+            let mut msg: MSG = std::mem::zeroed();
+            PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+        }
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let mode = line.trim();
+        if !["--capture", "--reopen", "--clipboard", "--open"].contains(&mode) {
+            return Ok(());
+        }
+        perf::mark("go");
+        args.push(mode.to_owned());
+    }
     let flag = |name: &str| args.iter().any(|a| a == name);
     let cycles = args.iter().position(|a| a == "--trace-cycles");
     let file = args

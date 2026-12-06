@@ -79,6 +79,11 @@ if ($windows) {
 #   to_main     created -> the program's own code started (loading the exe and its libraries)
 #   to_start    main -> the capture began
 #   to_shown    start -> the window was on screen
+# A process the `prestart` build started ahead of time (warm) was usually created long
+# before the shortcut, so it has no to_created, in_spawn or to_main; instead:
+#   to_go       shortcut -> the waiting process got the request (more than a few ms
+#               means it was still starting up when the shortcut came)
+#   to_start    go -> the capture began
 # Process ids are reused and the log is never trimmed, so each launch takes the first
 # row of its process at or after its own time (less a little: Windows stamps a new
 # process's creation time with a coarser clock than ours).
@@ -100,16 +105,23 @@ $launches = $marks | Where-Object { $_.role -in 'tray', 'cycles' -and $_.event -
     $spawned = & $after $_.pid "spawned $child" $from
     $created = & $after $child 'created' $from
     $main = & $after $child 'main' $from
+    $go = & $after $child 'go' $from
     $start = & $after $child 'start' $from
     $shown = & $after $child 'shown' $from
     $gap = { param($a, $b) if ($a -and $b) { $b.time_ms - $a.time_ms } }
+    # The tray logs `spawned` only for a process it started for this launch, so a
+    # launch without one went to a waiting process, even one still starting up then.
+    $warm = [bool]$go -and -not $spawned
+    if ($warm) { $created = $null; $main = $null; $began = $go } else { $go = $null; $began = $main }
     [pscustomobject]@{
         when       = [DateTimeOffset]::FromUnixTimeMilliseconds($_.time_ms).LocalDateTime
         pid        = $child
+        warm       = ('', 'yes')[$warm]
         to_created = & $gap $_ $created
         in_spawn   = & $gap $created $spawned
         to_main    = & $gap $created $main
-        to_start   = & $gap $main $start
+        to_go      = & $gap $_ $go
+        to_start   = & $gap $began $start
         to_shown   = & $gap $start $shown
         total_ms   = & $gap $_ $shown
     }

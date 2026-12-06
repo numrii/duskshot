@@ -69,6 +69,7 @@ fn role() -> &'static str {
         } else if has("--trace-cycles") && !has("--trace-autoclose") {
             "cycles"
         } else if ["--capture", "--reopen", "--clipboard", "--open"].iter().any(|f| has(f))
+            || cfg!(feature = "prestart") && has("--wait")
             || args.iter().any(|a| !a.starts_with("--"))
         {
             "overlay"
