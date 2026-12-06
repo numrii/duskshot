@@ -45,6 +45,16 @@ annotations):
 
 ## Done
 
+- Version 1.7.0:
+  - Saving over a file replaces it whole, only once the new one is written in full,
+    so a failed save (a full disk, say) never leaves it cut short. The file keeps its
+    permissions, creation date and other data of its own.
+  - Settings keep every value that can be read: one bad or unknown value falls back
+    to its default alone, instead of the whole file. Settings are written whole too.
+  - `--trace` logs launch timings, and display scaling for a blurry preview on
+    desktops that mix monitors with different scaling.
+  - Fixes: Reopen last capture no longer loses the capture if it cannot be opened;
+    turning the mouse wheel no longer briefly moves the pointer to the wrong place.
 - Version 1.6.0:
   - Turn guides: while the round handle is dragged, a level horizon through the middle
     of the region and a grid are drawn over it, fixed on screen so the capture turns
