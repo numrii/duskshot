@@ -2657,7 +2657,7 @@ impl Overlay {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let found = matches!(reading.outcome, Some(Ok(_)));
-                        let button = ui.add_enabled(found, egui::Button::new("Copy text"));
+                        let button = crate::theme::accept(ui, found, "Copy text");
                         if button.on_hover_text("Copy and close (Ctrl+Enter)").clicked() {
                             copy = Some(reading.text.clone());
                         }
@@ -2665,7 +2665,7 @@ impl Overlay {
                             reading.picked.clear();
                             reading.text = reading.picked_text();
                         }
-                        if ui.button("Close").on_hover_text("Esc").clicked() {
+                        if crate::theme::cancel(ui, "Close").on_hover_text("Esc").clicked() {
                             close = true;
                         }
                     });
@@ -2800,10 +2800,10 @@ impl Overlay {
                     ui.label(format!("It has {what}, and has not been copied or saved."));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Discard").on_hover_text("Enter").clicked() {
+                        if crate::theme::danger(ui, "Discard").on_hover_text("Enter").clicked() {
                             answer = Some(true);
                         }
-                        if ui.button("Keep editing").on_hover_text("Esc").clicked() {
+                        if crate::theme::cancel(ui, "Keep editing").on_hover_text("Esc").clicked() {
                             answer = Some(false);
                         }
                     });
@@ -3391,10 +3391,10 @@ impl Overlay {
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Save…").on_hover_text("Choose where (Enter)").clicked() {
+                        if crate::theme::accept(ui, true, "Save…").on_hover_text("Choose where (Enter)").clicked() {
                             save = true;
                         }
-                        if ui.button("Cancel").on_hover_text("Esc").clicked() {
+                        if crate::theme::cancel(ui, "Cancel").on_hover_text("Esc").clicked() {
                             self.save_open = false;
                         }
                     });

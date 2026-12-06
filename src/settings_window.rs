@@ -500,13 +500,13 @@ impl eframe::App for SettingsApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let changed = self.settings != self.saved;
-                if ui.add_enabled(changed, egui::Button::new("Save")).clicked() {
+                if crate::theme::accept(ui, changed, "Save").clicked() {
                     match self.settings.store() {
                         Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                         Err(e) => self.message = Some((format!("Could not save settings: {e}"), true)),
                     }
                 }
-                if ui.button("Cancel").clicked() {
+                if crate::theme::cancel(ui, "Cancel").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if ui.small_button("Restore defaults").clicked() {

@@ -1,5 +1,6 @@
-//! Duskshot's colour themes. Light, Dark and System are egui's own; Twilight is a dark
-//! theme of deep aubergine surfaces with lavender accents, and the default.
+//! Duskshot's colour themes. Light is egui's own, and Dark is egui's with brighter text;
+//! System is whichever of those Windows uses. Twilight is a dark theme of deep aubergine
+//! surfaces with lavender accents, and the default.
 
 use eframe::egui::{self, Color32, Stroke, Theme, Visuals};
 
@@ -29,11 +30,13 @@ pub fn apply(ctx: &egui::Context, setting: ThemeSetting) {
     if ctx.data(|d| d.get_temp::<ThemeSetting>(id)) == Some(setting) {
         return;
     }
-    // Twilight takes the place of the dark theme, so the others must put it back.
+    // Twilight takes the place of the dark theme, so the others must build Dark again.
     let mut dark = Visuals::dark();
     dark.text_options = ctx.style_of(Theme::Dark).visuals.text_options;
     if setting == ThemeSetting::Twilight {
         twilight(&mut dark);
+    } else {
+        bright_text(&mut dark);
     }
     ctx.set_visuals_of(Theme::Dark, dark);
     ctx.set_theme(egui::ThemePreference::from(setting));
@@ -46,6 +49,86 @@ pub fn window_theme(setting: ThemeSetting) -> egui::SystemTheme {
         ThemeSetting::Twilight | ThemeSetting::Dark => egui::SystemTheme::Dark,
         ThemeSetting::Light => egui::SystemTheme::Light,
         ThemeSetting::System => egui::SystemTheme::SystemDefault,
+    }
+}
+
+/// The button for what a dialog is for (Save, Copy), filled with the theme's selection
+/// colour so it stands out from the others.
+pub fn accept(ui: &mut egui::Ui, enabled: bool, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let selection = ui.visuals().selection;
+    filled(ui, enabled, text, selection.bg_fill, selection.stroke.color)
+}
+
+/// The button for a dialog whose action throws work away (Discard), filled with the
+/// theme's error colour so it reads as a warning.
+pub fn danger(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    let error = ui.visuals().error_fg_color;
+    filled(ui, true, text, error, Color32::from_gray(16))
+}
+
+/// A button filled with `fill`, labelled in `on`. A deep fill (egui's Dark selection and
+/// its pure red errors) is lightened, with dark text on it, so the button still reads as
+/// bright. A disabled one is left as an ordinary button, so it doesn't look clickable.
+fn filled(ui: &mut egui::Ui, enabled: bool, text: impl Into<egui::WidgetText>, fill: Color32, on: Color32) -> egui::Response {
+    if !enabled {
+        return ui.add_enabled(false, egui::Button::new(text));
+    }
+    let (fill, on) = if fill.intensity() < 0.45 {
+        (fill.lerp_to_gamma(Color32::WHITE, 0.4), Color32::from_gray(16))
+    } else {
+        (fill, on)
+    };
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for (state, shade) in [
+            (&mut w.inactive, fill),
+            (&mut w.hovered, fill.lerp_to_gamma(Color32::WHITE, 0.15)),
+            (&mut w.active, fill.lerp_to_gamma(Color32::BLACK, 0.15)),
+        ] {
+            state.weak_bg_fill = shade;
+            state.bg_fill = shade;
+            state.bg_stroke = Stroke::new(1.0, shade);
+            state.fg_stroke.color = on;
+        }
+        ui.button(text)
+    })
+    .inner
+}
+
+/// The button that backs out of a dialog (Cancel, Close, Keep editing): the theme's
+/// own button with its colour drained to grey, so it reads as the way back while its text
+/// stays as easy to read as any other.
+pub fn cancel(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.scope(|ui| {
+        let w = &mut ui.visuals_mut().widgets;
+        for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+            state.weak_bg_fill = desaturate(state.weak_bg_fill);
+            state.bg_fill = desaturate(state.bg_fill);
+            state.bg_stroke.color = desaturate(state.bg_stroke.color);
+            state.fg_stroke.color = desaturate(state.fg_stroke.color);
+        }
+        ui.button(text)
+    })
+    .inner
+}
+
+/// `c` halfway to the grey of the same brightness.
+fn desaturate(c: Color32) -> Color32 {
+    let grey = Color32::from_gray((c.intensity() * 255.0).round() as u8);
+    c.lerp_to_gamma(grey, 0.5)
+}
+
+/// egui's dark theme with text as light as Twilight's, in plain grey, in place of its own
+/// mid greys, which are hard to read. A hovered control keeps that text, its hover showing
+/// in its background, so it never dims under the mouse. Pressed stays egui's white, which is
+/// also what strong text (headings) is drawn in, so headings still stand out.
+fn bright_text(v: &mut Visuals) {
+    let text = Color32::from_gray((TEXT.intensity() * 255.0).round() as u8);
+    let weak = Color32::from_gray((TEXT_WEAK.intensity() * 255.0).round() as u8);
+    v.weak_text_color = Some(weak);
+    let w = &mut v.widgets;
+    for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.open] {
+        state.fg_stroke.color = text;
     }
 }
 
@@ -92,18 +175,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn twilight_replaces_dark_and_the_others_put_it_back() {
+    fn twilight_replaces_dark_and_the_others_bring_back_brighter_dark() {
         let ctx = egui::Context::default();
-        let dark_fill = || ctx.style_of(Theme::Dark).visuals.panel_fill;
-        let stock = dark_fill();
+        let dark = || ctx.style_of(Theme::Dark).visuals.clone();
+        let stock = dark().panel_fill;
+        let bright = Color32::from_gray((TEXT.intensity() * 255.0).round() as u8);
         apply(&ctx, ThemeSetting::Twilight);
-        assert_eq!(dark_fill(), BACKGROUND);
+        assert_eq!(dark().panel_fill, BACKGROUND);
+        assert_eq!(dark().text_color(), TEXT);
         assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::Dark);
         apply(&ctx, ThemeSetting::Dark);
-        assert_eq!(dark_fill(), stock);
+        assert_eq!(dark().panel_fill, stock);
+        assert_eq!(dark().text_color(), bright);
+        assert_eq!(dark().widgets.hovered.fg_stroke.color, bright);
+        assert_eq!(dark().strong_text_color(), Color32::WHITE);
         apply(&ctx, ThemeSetting::Twilight);
         apply(&ctx, ThemeSetting::System);
-        assert_eq!(dark_fill(), stock);
+        assert_eq!(dark().panel_fill, stock);
+        assert_eq!(dark().text_color(), bright);
         assert_eq!(ctx.options(|o| o.theme_preference), egui::ThemePreference::System);
     }
 }
