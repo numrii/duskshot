@@ -69,6 +69,12 @@ video alone without audio or trimming is roughly two and a half to three and a h
 
 ## Done
 
+- Version 1.7.1:
+  - The button a dialog is for (Save, Copy text) is filled with the theme's accent
+    colour, Discard with its error colour, and the way back (Cancel, Close, Keep
+    editing) is a greyer button beside it.
+  - The Dark theme's text is as bright as Twilight's, in plain grey, instead of egui's
+    mid greys.
 - Version 1.7.0:
   - Saving over a file replaces it whole, only once the new one is written in full,
     so a failed save (a full disk, say) never leaves it cut short. The file keeps its
