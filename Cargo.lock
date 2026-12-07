@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "duskshot"
-version = "1.7.1"
+version = "1.7.2"
 dependencies = [
  "arboard",
  "eframe",

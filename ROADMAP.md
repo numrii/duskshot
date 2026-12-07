@@ -69,6 +69,10 @@ video alone without audio or trimming is roughly two and a half to three and a h
 
 ## Done
 
+- Version 1.7.2:
+  - Drawing a selection from the top-left corner of the screen no longer makes the
+    capture window shrink and jump back, and the screenshot is no longer drawn one
+    pixel low.
 - Version 1.7.1:
   - The button a dialog is for (Save, Copy text) is filled with the theme's accent
     colour, Discard with its error colour, and the way back (Cancel, Close, Keep
