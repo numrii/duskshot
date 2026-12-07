@@ -23,8 +23,8 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, KillTimer, SetForegroundWindow, SetTimer, SetWindowPos,
-    HWND_TOPMOST, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
-    WM_PAINT, WM_TIMER,
+    HTCLIENT, HWND_TOPMOST, SWP_FRAMECHANGED, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER,
 };
 
 use winit::event_loop::{DeviceEvents, EventLoop};
@@ -624,7 +624,8 @@ fn bump(f: impl FnOnce(&mut MsgStats)) {
     STATS.set(stats);
 }
 
-/// Window subclass that keeps the overlay repainting under a flood of mouse input.
+/// Window subclass that keeps the overlay repainting under a flood of mouse input, and
+/// makes the whole window its drawing area (see the end).
 ///
 /// Windows only delivers paint messages when the message queue is otherwise empty. A
 /// mouse polling at up to 8000 Hz keeps a mouse-move pending almost all the time, so
@@ -637,6 +638,11 @@ fn bump(f: impl FnOnce(&mut MsgStats)) {
 ///    wheel message, or by a short timer once the mouse stops.
 /// 2. Do not wait for an idle queue: when a move is passed on and the last frame is
 ///    older than `MAX_PAINT_DELAY`, paint synchronously right away.
+///
+/// It also makes the whole window client area. winit gives an undecorated window a
+/// sizing frame and, for its drop shadow, keeps the top row of pixels out of the client
+/// area; there a press started a resize from the top edge or corner (the window shrank
+/// and jumped back), and everything was drawn one pixel low.
 // WM_MOUSEMOVE is matched on its own first, then the rest of the mouse range.
 #[allow(clippy::match_overlapping_arm)]
 unsafe extern "system" fn pump_guard(
@@ -702,6 +708,11 @@ unsafe extern "system" fn pump_guard(
                     DefSubclassProc(hwnd, WM_MOUSEMOVE, w, at);
                 }
             }
+            // Client area right to the edges: the proposed window rectangle is left as
+            // the client rectangle. Only for a real calculation (wparam set).
+            WM_NCCALCSIZE if wparam != 0 => return 0,
+            // No edge, corner or caption anywhere: every pixel is the capture's.
+            WM_NCHITTEST => return HTCLIENT as LRESULT,
             WM_NCDESTROY => {
                 RemoveWindowSubclass(hwnd, Some(pump_guard), MOUSE_THROTTLE_ID);
             }
@@ -1656,7 +1667,10 @@ impl Overlay {
             let in_place = GetWindowRect(hwnd, &mut now) != 0
                 && (now.left, now.top, now.right, now.bottom) == (m.left, m.top, m.right, m.bottom);
             if force || !in_place {
-                SetWindowPos(hwnd, HWND_TOPMOST, m.left, m.top, m.right - m.left, m.bottom - m.top, 0);
+                // The first time, also have the frame worked out again, now that
+                // `pump_guard` makes the whole window client area.
+                let flags = if force { SWP_FRAMECHANGED } else { 0 };
+                SetWindowPos(hwnd, HWND_TOPMOST, m.left, m.top, m.right - m.left, m.bottom - m.top, flags);
             }
             !in_place
         }
