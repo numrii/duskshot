@@ -136,7 +136,7 @@ pub fn run() -> AnyResult<()> {
             .with_title("Duskshot settings")
             .with_icon(crate::appicon::window_icon())
             .with_inner_size([880.0, 700.0])
-            .with_min_inner_size([680.0, 300.0])
+            .with_min_inner_size([760.0, 300.0])
             .with_resizable(true),
         wgpu_options: crate::overlay::gpu_options(eframe::egui_wgpu::SurfaceConfig::HIGH_THROUGHPUT),
         ..Default::default()
@@ -551,6 +551,36 @@ fn rows(id: &str) -> egui::Grid {
     egui::Grid::new(id).num_columns(2).min_col_width(LABEL_WIDTH).spacing([8.0, 6.0])
 }
 
+/// The default save folder, with buttons to change it. A chosen folder has a line to
+/// itself, cut short if need be (hovering shows all of it), and the buttons go below:
+/// beside it, a long path would push them out of the window.
+fn folder_setting(ui: &mut egui::Ui, folder: &mut String) {
+    ui.vertical(|ui| {
+        let custom = !folder.trim().is_empty();
+        if custom {
+            let tip = format!("{folder}\nWhere the save dialog opens");
+            ui.add(egui::Label::new(folder.as_str()).truncate()).on_hover_text(tip);
+        }
+        ui.horizontal(|ui| {
+            if !custom {
+                ui.label("Pictures").on_hover_text("Where the save dialog opens");
+            }
+            if ui.button("Browse…").clicked() {
+                let mut dialog = rfd::FileDialog::new().set_title("Default save folder");
+                if let Some(dir) = settings::pictures_folder() {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(dir) = dialog.pick_folder() {
+                    *folder = dir.display().to_string();
+                }
+            }
+            if custom && ui.small_button("Use Pictures").clicked() {
+                folder.clear();
+            }
+        });
+    });
+}
+
 fn hint(ui: &mut egui::Ui, text: &str) {
     let weak = ui.visuals().weak_text_color();
     ui.label(RichText::new(text).color(weak).small());
@@ -746,27 +776,44 @@ impl SettingsApp {
             });
             ui.end_row();
             ui.label("Folder");
-            ui.horizontal(|ui| {
-                let shown = if save.folder.trim().is_empty() { "Pictures".to_owned() } else { save.folder.clone() };
-                ui.add(egui::Label::new(shown).truncate()).on_hover_text("Where the save dialog opens");
-                if ui.button("Browse…").clicked() {
-                    let mut dialog = rfd::FileDialog::new().set_title("Default save folder");
-                    if let Some(dir) = settings::pictures_folder() {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    if let Some(dir) = dialog.pick_folder() {
-                        save.folder = dir.display().to_string();
-                    }
-                }
-                if !save.folder.is_empty() && ui.small_button("Use Pictures").clicked() {
-                    save.folder.clear();
-                }
-            });
+            folder_setting(ui, &mut save.folder);
             ui.end_row();
         });
         let mut preview = SaveOptions::from_settings(&self.settings);
         preview.format = Format::from(self.settings.save.format);
         ui.label(RichText::new(preview.file_name()).color(weak).small());
         ui.add_space(8.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_save_folder_stays_inside_its_column() {
+        // The narrowest column the window allows, and a roomier one.
+        for width in [368.0, 430.0] {
+            for folder in ["", "D:\\Shots", &format!("C:\\Users\\someone\\{}", "a long folder name\\".repeat(12))] {
+                let ctx = egui::Context::default();
+                let mut folder = folder.to_owned();
+                let mut right = 0.0;
+                // A grid settles its column widths over the first frames.
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        ui.set_max_width(width);
+                        let left = ui.max_rect().left();
+                        let grid = rows("saving").show(ui, |ui| {
+                            ui.label("Folder");
+                            folder_setting(ui, &mut folder);
+                            ui.end_row();
+                        });
+                        right = grid.response.rect.right() - left;
+                    });
+                    out.textures_delta.clear();
+                }
+                assert!(right <= width + 0.5, "{right} wide in {width} with {folder:?}");
+            }
+        }
     }
 }
