@@ -26,6 +26,9 @@ const PUSH: f32 = 100.0;
 /// Seconds after reaching an edge before a push counts: the overshoot of a quick drag up
 /// to it is over by then, however finely the mouse counts.
 const SETTLE: f64 = 0.15;
+/// How fast a push must go to get anywhere, in the same pixels per second: a push wears
+/// off at this rate, so a hand that drifts while lining up an edge never adds up to one.
+const DRIFT: f32 = 200.0;
 /// A pause this long (seconds) ends a push; the next one starts from nothing.
 const PAUSE: f64 = 0.25;
 /// Frames in which something moves the pointer, or tries to, without the mouse reporting
@@ -59,6 +62,8 @@ pub struct Hold {
     /// How far the current push has got, and when it last got further.
     pub push: f32,
     pushed_at: f64,
+    /// When the last frame was.
+    seen: f64,
     /// Frames so far without a word from the mouse (see `SILENT_FRAMES`).
     silent: u8,
     /// Pushed through: the region may cover several monitors until the drag ends.
@@ -80,6 +85,7 @@ impl Hold {
             arrived: 0.0,
             push: 0.0,
             pushed_at: 0.0,
+            seen: 0.0,
             silent: 0,
             crossed: false,
             free: false,
@@ -183,7 +189,9 @@ impl Hold {
         } else {
             0.0
         };
-        self.push = (self.push + out).max(0.0);
+        let worn = DRIFT * (now - self.seen) as f32;
+        self.seen = now;
+        self.push = ((self.push - worn).max(0.0) + out).max(0.0);
         if out > 0.0 {
             self.pushed_at = now;
         }
@@ -353,7 +361,7 @@ mod tests {
             hold.frame(pos2(1439.0, 900.0), true, by(300.0, 5.0), 1.0 + f64::from(i) * 0.02);
         }
         assert!(!hold.crossed);
-        for i in 0..4 {
+        for i in 0..5 {
             assert!(!hold.crossed);
             hold.frame(pos2(1439.0, 900.0), true, by(PUSH / 4.0, 5.0), 1.2 + f64::from(i) * 0.02);
         }
@@ -405,7 +413,7 @@ mod tests {
             let mut hold = Hold::new(a, &[a, b]);
             hold.frame(pos2(999.0, 999.0), true, by(900.0, 900.0), 1.0);
             assert!(hold.at_edge() && !hold.crossed);
-            for i in 0..4 {
+            for i in 0..5 {
                 assert!(!hold.crossed);
                 hold.frame(pos2(999.0, 999.0), false, push, 1.2 + f64::from(i) * 0.02);
             }
@@ -434,12 +442,26 @@ mod tests {
             })
         };
         // Straight, at 45 and at 50 degrees: the steeper, the longer it takes.
-        assert_eq!(frames(40.0, 0.0), Some(4));
-        assert_eq!(frames(40.0, 40.0), Some(4));
-        assert_eq!(frames(40.0, 48.0), Some(7));
-        assert_eq!(frames(40.0, -48.0), Some(7));
+        assert_eq!(frames(40.0, 0.0), Some(5));
+        assert_eq!(frames(40.0, 40.0), Some(5));
+        assert_eq!(frames(40.0, 48.0), Some(8));
+        assert_eq!(frames(40.0, -48.0), Some(8));
         // Mostly along the edge.
         assert_eq!(frames(40.0, 90.0), None);
+    }
+
+    #[test]
+    fn drifting_outward_slowly_does_not_cross() {
+        // Ten seconds against the edge, moving outward at `speed` pixels a second.
+        let crosses = |speed: f32| {
+            let mut hold = portrait();
+            (0..1000).any(|i| {
+                hold.frame(pos2(1439.0, 900.0), true, by(speed / 100.0, 0.0), 1.0 + f64::from(i) * 0.01);
+                hold.crossed
+            })
+        };
+        assert!(!crosses(DRIFT * 0.9));
+        assert!(crosses(DRIFT * 1.5));
     }
 
     #[test]
