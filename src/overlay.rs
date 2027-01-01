@@ -2162,13 +2162,13 @@ impl Overlay {
         self.action = Some(action);
     }
 
-    /// The monitor the pointer is being kept on, if it is.
+    /// The monitor the region is being kept on, if it is.
     fn held_on(&self) -> Option<Rect> {
         self.hold.as_ref().filter(|h| !h.crossed).map(|h| h.monitor)
     }
 
-    /// Per frame, after the drag was handled: keep the pointer on the drag's monitor,
-    /// or let it go when the drag is over or has pushed through the edge.
+    /// Per frame, after the drag was handled: keep the pointer where the hold allows, or
+    /// let it go when the drag is over.
     fn update_hold(&mut self, ctx: &egui::Context, pointer: Option<Pos2>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
         let (touch, now) =
@@ -2183,14 +2183,16 @@ impl Overlay {
             if let Some(m) = motion {
                 trace(&format!("hold motion={:.0},{:.0} absolute={} push={:.0} crossed={}", m.by.x, m.by.y, m.absolute, hold.push, hold.crossed));
             }
-            hold.crossed |= touch; // a finger or pen cannot push through
+            if touch {
+                hold.let_go(); // a finger or pen cannot push through
+            }
         }
         if let Some(hwnd) = self.hwnd {
             self.raw_mouse.set(hwnd, self.hold.as_ref().is_some_and(Hold::at_edge));
         }
         let in_front = self.hwnd.is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
         let b = self.desktop.bounds;
-        self.clip.set(self.held_on().filter(|_| in_front).map(|m| RECT {
+        self.clip.set(self.hold.as_ref().and_then(Hold::area).filter(|_| in_front).map(|m| RECT {
             left: b.left + m.min.x as i32,
             top: b.top + m.min.y as i32,
             right: b.left + m.max.x as i32,

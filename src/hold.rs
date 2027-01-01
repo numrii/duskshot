@@ -4,14 +4,15 @@
 //! next one. Where they do not line up it is worse: there Windows, or a tool such as
 //! DisplayFusion, may move the pointer a long way to get it across, and the region jumps
 //! with it. So during a drag the pointer is confined to its monitor (`Clip`), and a
-//! deliberate push against the edge lets it through for the rest of that drag (`Hold`).
+//! deliberate push against the edge lets it through (`Hold`). For the rest of that drag it
+//! may go back and forth, but still only where the monitors touch.
 //! Held in place, the pointer reports no movement, so the push is measured from the
 //! mouse's own motion (`RawMouse`). Those messages come thousands a second from a fast
 //! mouse, so they are only asked for while a drag is up against such an edge.
 
 use std::cell::Cell;
 
-use eframe::egui::{vec2, Pos2, Rect, Vec2};
+use eframe::egui::{pos2, vec2, Pos2, Rect, Vec2};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT,
@@ -20,8 +21,8 @@ use windows_sys::Win32::UI::Input::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, SystemParametersInfoW, SPI_GETMOUSESPEED};
 
 /// How far the mouse must be pushed against an edge to cross it, in the pixels the
-/// pointer would have moved (see `speed_factor`): about 6 mm with an 800 dpi mouse.
-const PUSH: f32 = 200.0;
+/// pointer would have moved (see `speed_factor`): about 3 mm with an 800 dpi mouse.
+const PUSH: f32 = 100.0;
 /// Seconds after reaching an edge before a push counts: the overshoot of a quick drag up
 /// to it is over by then, however finely the mouse counts.
 const SETTLE: f64 = 0.15;
@@ -60,14 +61,57 @@ pub struct Hold {
     pushed_at: f64,
     /// Frames so far without a word from the mouse (see `SILENT_FRAMES`).
     silent: u8,
-    /// Pushed through: the pointer is free until the drag ends.
+    /// Pushed through: the region may cover several monitors until the drag ends.
     pub crossed: bool,
+    /// Not held at all: whatever moves the pointer is not a mouse.
+    free: bool,
+    /// The monitor the pointer is on, and where it was last seen.
+    on: Rect,
+    last: Pos2,
 }
 
 impl Hold {
     pub fn new(monitor: Rect, monitors: &[Rect]) -> Self {
         let others = monitors.iter().copied().filter(|m| *m != monitor).collect();
-        Self { monitor, others, was_at: (0, 0), arrived: 0.0, push: 0.0, pushed_at: 0.0, silent: 0, crossed: false }
+        Self {
+            monitor,
+            others,
+            was_at: (0, 0),
+            arrived: 0.0,
+            push: 0.0,
+            pushed_at: 0.0,
+            silent: 0,
+            crossed: false,
+            free: false,
+            on: monitor,
+            last: monitor.center(),
+        }
+    }
+
+    /// Stop holding the pointer for the rest of the drag.
+    pub fn let_go(&mut self) {
+        (self.crossed, self.free) = (true, true);
+    }
+
+    /// Where the pointer may go, if it is limited: the drag's monitor or, once pushed
+    /// through, the one it is on and those right beside it from where it is. Going on
+    /// from anywhere else would invite the jump again.
+    pub fn area(&self) -> Option<Rect> {
+        if self.free {
+            return None;
+        }
+        if !self.crossed {
+            return Some(self.monitor);
+        }
+        let (m, p) = (self.on, self.last.round() + vec2(0.5, 0.5));
+        let (x, y) = (edge_at(self.last.x, m.min.x, m.max.x), edge_at(self.last.y, m.min.y, m.max.y));
+        let (left, right, up, down) = (m.min.x - 0.5, m.max.x + 0.5, m.min.y - 0.5, m.max.y + 0.5);
+        let mut next = vec![pos2(left, p.y), pos2(right, p.y), pos2(p.x, up), pos2(p.x, down)];
+        if x != 0 && y != 0 {
+            next.push(pos2(if x < 0 { left } else { right }, if y < 0 { up } else { down }));
+        }
+        let beside = self.others.iter().chain([&self.monitor]).filter(|o| next.iter().any(|n| o.contains(*n)));
+        Some(beside.fold(m, |area, o| area.union(*o)))
     }
 
     /// Whether the pointer is up against an edge with another monitor right beyond it.
@@ -81,12 +125,18 @@ impl Hold {
     /// `motion`. A pen, a remote session or a virtual machine only
     /// says where the pointer is and could never push through, so it is let go.
     pub fn frame(&mut self, p: Pos2, moved: bool, motion: Option<Motion>, now: f64) {
+        let pixel = p.round() + vec2(0.5, 0.5);
+        if let Some(on) = self.others.iter().chain([&self.monitor]).find(|m| m.contains(pixel)) {
+            (self.on, self.last) = (*on, p);
+        }
         match motion {
-            Some(Motion { absolute: true, .. }) => self.crossed = true,
+            Some(Motion { absolute: true, .. }) => self.let_go(),
             Some(_) => self.silent = 0,
             None if moved && self.at_edge() => {
                 self.silent += 1;
-                self.crossed |= self.silent >= SILENT_FRAMES;
+                if self.silent >= SILENT_FRAMES {
+                    self.let_go();
+                }
             }
             None => {}
         }
@@ -280,7 +330,6 @@ impl RawMouse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::pos2;
 
     fn by(x: f32, y: f32) -> Option<Motion> {
         Some(Motion { by: vec2(x, y), absolute: false })
@@ -306,12 +355,40 @@ mod tests {
         assert!(!hold.crossed);
         for i in 0..4 {
             assert!(!hold.crossed);
-            hold.frame(pos2(1439.0, 900.0), true, by(50.0, 5.0), 1.2 + f64::from(i) * 0.02);
+            hold.frame(pos2(1439.0, 900.0), true, by(PUSH / 4.0, 5.0), 1.2 + f64::from(i) * 0.02);
         }
         assert!(hold.crossed);
-        // Free for the rest of the drag.
+        // Through for the rest of the drag.
         hold.frame(pos2(700.0, 900.0), true, by(-800.0, 0.0), 1.4);
         assert!(hold.crossed);
+    }
+
+    #[test]
+    fn once_through_the_pointer_crosses_only_where_the_monitors_touch() {
+        let mut hold = portrait();
+        let (left, right) = (hold.monitor, hold.others[0]);
+        let mut at = |x: f32, y: f32| {
+            hold.frame(pos2(x, y), true, None, 1.0);
+            hold.area()
+        };
+        assert_eq!(at(1439.0, 900.0), Some(left));
+        hold.crossed = true;
+        let mut at = |x: f32, y: f32| {
+            hold.frame(pos2(x, y), true, None, 1.0);
+            hold.area()
+        };
+        // Level with the other monitor, both ways.
+        assert_eq!(at(1439.0, 900.0), Some(left.union(right)));
+        assert_eq!(at(1500.0, 900.0), Some(left.union(right)));
+        assert_eq!(at(1439.0, 336.0), Some(left.union(right)));
+        assert_eq!(at(1439.0, 1775.0), Some(left.union(right)));
+        // Back on the left, above and below it: not across.
+        assert_eq!(at(1439.0, 335.0), Some(left));
+        assert_eq!(at(1439.0, 1776.0), Some(left));
+        assert_eq!(at(700.0, 2000.0), Some(left));
+        // Something that is not a mouse goes where it likes.
+        hold.let_go();
+        assert_eq!(hold.area(), None);
     }
 
     #[test]
@@ -323,7 +400,8 @@ mod tests {
     fn monitors_touching_at_a_corner_can_be_crossed() {
         let a = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 1000.0));
         let b = Rect::from_min_max(pos2(1000.0, 1000.0), pos2(2000.0, 2000.0));
-        for push in [by(50.0, 50.0), by(50.0, 0.0), by(0.0, 50.0)] {
+        let step = PUSH / 4.0;
+        for push in [by(step, step), by(step, 0.0), by(0.0, step)] {
             let mut hold = Hold::new(a, &[a, b]);
             hold.frame(pos2(999.0, 999.0), true, by(900.0, 900.0), 1.0);
             assert!(hold.at_edge() && !hold.crossed);
@@ -351,7 +429,7 @@ mod tests {
             let mut hold = portrait();
             hold.frame(pos2(1439.0, 400.0), true, None, 1.0);
             (0..50).find(|&i| {
-                hold.frame(pos2(1439.0, 400.0 + i as f32), true, by(x, y), 1.2 + f64::from(i) * 0.01);
+                hold.frame(pos2(1439.0, 400.0 + i as f32), true, by(x * PUSH / 200.0, y * PUSH / 200.0), 1.2 + f64::from(i) * 0.01);
                 hold.crossed
             })
         };
