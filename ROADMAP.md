@@ -69,6 +69,10 @@ video alone without audio or trimming is roughly two and a half to three and a h
 
 ## Done
 
+- Version 1.8.1:
+  - The downloads no longer have the version in their names: `duskshot.exe` is the
+    personal build, `duskshot-restrictive.exe` the other. Replacing the file with a newer
+    one keeps starting with Windows and shortcuts working.
 - Version 1.8.0:
   - With several monitors, drawing or resizing a region stops at the edge of the
     monitor until the pointer is clearly past it, and the region no longer jumps where
