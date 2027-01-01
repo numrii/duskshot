@@ -17,11 +17,14 @@ use windows_sys::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT,
     RIM_TYPEMOUSE,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor, SystemParametersInfoW, SPI_GETMOUSESPEED};
 
-/// How far the mouse must be pushed against an edge to cross it, in the mouse's own
-/// counts: about 6 mm with an 800 dpi mouse.
+/// How far the mouse must be pushed against an edge to cross it, in the pixels the
+/// pointer would have moved (see `speed_factor`): about 6 mm with an 800 dpi mouse.
 const PUSH: f32 = 200.0;
+/// Seconds after reaching an edge before a push counts: the overshoot of a quick drag up
+/// to it is over by then, however finely the mouse counts.
+const SETTLE: f64 = 0.15;
 /// A pause this long (seconds) ends a push; the next one starts from nothing.
 const PAUSE: f64 = 0.25;
 /// Frames in which the pointer slides along the edge without the mouse reporting any
@@ -50,6 +53,8 @@ pub struct Hold {
     others: Vec<Rect>,
     /// The edges the pointer was against last frame.
     was_at: (i8, i8),
+    /// When it got there.
+    arrived: f64,
     /// How far the current push has got, and when it last got further.
     pub push: f32,
     pushed_at: f64,
@@ -62,7 +67,7 @@ pub struct Hold {
 impl Hold {
     pub fn new(monitor: Rect, monitors: &[Rect]) -> Self {
         let others = monitors.iter().copied().filter(|m| *m != monitor).collect();
-        Self { monitor, others, was_at: (0, 0), push: 0.0, pushed_at: 0.0, silent: 0, crossed: false }
+        Self { monitor, others, was_at: (0, 0), arrived: 0.0, push: 0.0, pushed_at: 0.0, silent: 0, crossed: false }
     }
 
     /// Whether the pointer is up against an edge with another monitor right beyond it.
@@ -92,7 +97,13 @@ impl Hold {
             self.others.iter().any(|o| o.contains(next))
         };
         let (x, y) = (edge_at(p.x, m.min.x, m.max.x), edge_at(p.y, m.min.y, m.max.y));
-        let at = (if beyond(x, 0) { x } else { 0 }, if beyond(0, y) { y } else { 0 });
+        let straight = (if beyond(x, 0) { x } else { 0 }, if beyond(0, y) { y } else { 0 });
+        // In a corner that only touches another monitor's corner, the way on is diagonal.
+        let corner = straight == (0, 0) && x != 0 && y != 0 && beyond(x, y);
+        let at = if corner { (x, y) } else { straight };
+        if at != (0, 0) && self.was_at == (0, 0) {
+            self.arrived = now;
+        }
         if at == (0, 0) || now - self.pushed_at > PAUSE {
             self.push = 0.0;
         }
@@ -102,7 +113,17 @@ impl Hold {
             let out = d * f32::from(at);
             if at == 0 || at != was || (out > 0.0 && out <= along.abs()) { 0.0 } else { out }
         };
-        let out = outward(at.0, self.was_at.0, motion.x, motion.y) + outward(at.1, self.was_at.1, motion.y, motion.x);
+        let out = if now - self.arrived < SETTLE {
+            0.0
+        } else if !corner {
+            outward(at.0, self.was_at.0, motion.x, motion.y) + outward(at.1, self.was_at.1, motion.y, motion.x)
+        } else if at == self.was_at {
+            // Nowhere to slide to: whatever goes outward along either axis counts.
+            let (dx, dy) = (motion.x * f32::from(x), motion.y * f32::from(y));
+            if dx.abs() > dy.abs() { dx } else { dy }
+        } else {
+            0.0
+        };
         self.push = (self.push + out).max(0.0);
         if out > 0.0 {
             self.pushed_at = now;
@@ -150,7 +171,8 @@ impl Drop for Clip {
 /// What the mouse itself reported since last asked.
 #[derive(Clone, Copy, Default)]
 pub struct Motion {
-    /// How far it moved, in its own counts.
+    /// How far it moved: in its own counts as they arrive, in the pixels they stand for
+    /// once taken (see `RawMouse::take`).
     pub by: Vec2,
     /// It reports positions instead of movement.
     pub absolute: bool,
@@ -164,6 +186,21 @@ thread_local! {
 #[derive(Default)]
 pub struct RawMouse {
     on: bool,
+    /// See `speed_factor`; read whenever this is switched on.
+    factor: f32,
+}
+
+/// Pointer pixels per mouse count at the Windows pointer speed `speed` (1 to 20), without
+/// acceleration. Someone with a high-dpi mouse often turns that down, so their counts are
+/// worth less. Limited so that a push is never shorter than `PUSH` counts, nor endless at
+/// the slowest speeds.
+fn speed_factor(speed: i32) -> f32 {
+    let factor = match speed {
+        ..=2 => 0.0625,
+        3..=10 => (speed - 2) as f32 / 8.0,
+        _ => 1.0,
+    };
+    factor.clamp(0.125, 1.0)
 }
 
 impl RawMouse {
@@ -171,6 +208,11 @@ impl RawMouse {
     pub fn set(&mut self, hwnd: HWND, on: bool) {
         if on == self.on {
             return;
+        }
+        if on {
+            let mut speed = 10i32;
+            unsafe { SystemParametersInfoW(SPI_GETMOUSESPEED, 0, std::ptr::from_mut(&mut speed).cast(), 0) };
+            self.factor = speed_factor(speed);
         }
         // Generic desktop page, mouse. Removing takes no window.
         let device = RAWINPUTDEVICE {
@@ -185,9 +227,9 @@ impl RawMouse {
         self.on = on;
     }
 
-    /// The motion since the last call, if the mouse reported any.
+    /// The motion since the last call, in pointer pixels, if the mouse reported any.
     pub fn take(&self) -> Option<Motion> {
-        MOTION.take()
+        MOTION.take().map(|m| Motion { by: m.by * self.factor, ..m })
     }
 
     /// A `WM_INPUT` message arrived: add up what it says.
@@ -235,14 +277,50 @@ mod tests {
         // A fast flick up to the edge: that frame's motion is the way there.
         hold.frame(pos2(1439.0, 900.0), true, by(900.0, 0.0), 1.0);
         assert!(!hold.crossed);
+        // Nor does the rest of the flick, however many counts a fine mouse makes of it.
+        for i in 1..7 {
+            hold.frame(pos2(1439.0, 900.0), true, by(300.0, 5.0), 1.0 + f64::from(i) * 0.02);
+        }
+        assert!(!hold.crossed);
         for i in 0..4 {
             assert!(!hold.crossed);
-            hold.frame(pos2(1439.0, 900.0), true, by(50.0, 5.0), 1.0 + f64::from(i) * 0.02);
+            hold.frame(pos2(1439.0, 900.0), true, by(50.0, 5.0), 1.2 + f64::from(i) * 0.02);
         }
         assert!(hold.crossed);
         // Free for the rest of the drag.
-        hold.frame(pos2(700.0, 900.0), true, by(-800.0, 0.0), 1.2);
+        hold.frame(pos2(700.0, 900.0), true, by(-800.0, 0.0), 1.4);
         assert!(hold.crossed);
+    }
+
+    #[test]
+    fn a_push_allows_for_the_pointer_speed() {
+        assert_eq!([1, 4, 6, 10, 20].map(speed_factor), [0.125, 0.25, 0.5, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn monitors_touching_at_a_corner_can_be_crossed() {
+        let a = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 1000.0));
+        let b = Rect::from_min_max(pos2(1000.0, 1000.0), pos2(2000.0, 2000.0));
+        for push in [by(50.0, 50.0), by(50.0, 0.0), by(0.0, 50.0)] {
+            let mut hold = Hold::new(a, &[a, b]);
+            hold.frame(pos2(999.0, 999.0), true, by(900.0, 900.0), 1.0);
+            assert!(hold.at_edge() && !hold.crossed);
+            for i in 0..4 {
+                assert!(!hold.crossed);
+                hold.frame(pos2(999.0, 999.0), false, push, 1.2 + f64::from(i) * 0.02);
+            }
+            assert!(hold.crossed);
+        }
+        // Not from the edges beside that corner, nor by pulling away from it.
+        let mut hold = Hold::new(a, &[a, b]);
+        for i in 0..50 {
+            hold.frame(pos2(999.0, 990.0), false, by(50.0, 0.0), 1.0 + f64::from(i) * 0.02);
+        }
+        assert!(!hold.at_edge());
+        for i in 0..50 {
+            hold.frame(pos2(999.0, 999.0), false, by(-50.0, 10.0), 3.0 + f64::from(i) * 0.02);
+        }
+        assert!(!hold.crossed);
     }
 
     #[test]

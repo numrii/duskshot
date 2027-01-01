@@ -614,6 +614,8 @@ struct MsgStats {
 thread_local! {
     static LAST_FORWARDED: Cell<Option<Instant>> = const { Cell::new(None) };
     static LAST_PAINT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// When the last paint was done; `LAST_PAINT` is when it began.
+    static PAINTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static PENDING: Cell<Option<(WPARAM, LPARAM)>> = const { Cell::new(None) };
     static STATS: Cell<MsgStats> = const { Cell::new(MsgStats {
         moves: 0, moves_forwarded: 0, other: 0, forced_paints: 0, slowest: (0, 0), paint_us: 0,
@@ -685,11 +687,15 @@ unsafe extern "system" fn pump_guard(
                 return result;
             }
             // The mouse pushing against a monitor's edge (see `hold`): the pointer itself
-            // stands still, so nothing else would bring the next frame.
+            // stands still, so nothing else would bring the next frame. Windows does not
+            // merge these messages as it does moves, and a paint can take longer than
+            // `MAX_PAINT_DELAY`: timed from the start of the last one, every message
+            // would bring another and the queue would fall seconds behind. So the time
+            // between paints goes to the queue.
             WM_INPUT => {
                 RawMouse::on_input(lparam);
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                if LAST_PAINT.get().is_none_or(|last| last.elapsed() >= MAX_PAINT_DELAY) {
+                if PAINTED.get().is_none_or(|last| last.elapsed() >= MAX_PAINT_DELAY) {
                     RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT | RDW_UPDATENOW);
                 }
                 return result;
@@ -698,6 +704,7 @@ unsafe extern "system" fn pump_guard(
                 let start = Instant::now();
                 LAST_PAINT.set(Some(start));
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                PAINTED.set(Some(Instant::now()));
                 let us = start.elapsed().as_micros() as u32;
                 bump(|s| s.paint_us = us);
                 return result;
@@ -770,8 +777,19 @@ impl Drag {
                     pixel(hx, start.x, orig.min.x, orig.max.x),
                     pixel(hy, start.y, orig.min.y, orig.max.y),
                 );
-                at(edge).filter(|m| m.distance_to_pos(start) <= 2.0 * GRAB_TOLERANCE).or_else(|| at(start))
+                at(edge).or_else(|| at(start))
             }
+        }
+    }
+
+    /// This drag for a pointer kept on `monitor`. An edge grabbed from across the border
+    /// has the pointer moved back over it, which must not count as dragging the edge.
+    fn kept_on(self, monitor: Rect) -> Self {
+        match self {
+            Drag::Resize { start, orig, hx, hy } => {
+                Drag::Resize { start: start.clamp(monitor.min, monitor.max - vec2(1.0, 1.0)), orig, hx, hy }
+            }
+            _ => self,
         }
     }
 
@@ -802,8 +820,12 @@ impl Drag {
                 // Worked out for the edge being dragged, then turned back into the
                 // pointer position that puts it there.
                 let axis = |h: i8, v: f32, start: f32, (from, to): (f32, f32), lo: f32, hi: f32| {
-                    if h == 0 || v == start {
+                    if h == 0 {
                         return v;
+                    }
+                    // Not exactly equal after going through egui's points and back.
+                    if (v - start).abs() < 0.01 {
+                        return start;
                     }
                     let edge = if h > 0 { to } else { from };
                     let target = match edge_at(v, lo, hi) {
@@ -2126,9 +2148,13 @@ impl Overlay {
                 self.pending_undo = Some(self.annotations.clone());
             }
         }
-        self.hold = match &action {
+        self.hold = match &mut action {
             Action::Region(drag) if self.desktop.opened.is_none() && self.desktop.monitors.len() > 1 => {
-                drag.monitor(&self.desktop.monitors).map(|m| Hold::new(m, &self.desktop.monitors))
+                let monitor = drag.monitor(&self.desktop.monitors);
+                if let Some(m) = monitor {
+                    *drag = drag.kept_on(m);
+                }
+                monitor.map(|m| Hold::new(m, &self.desktop.monitors))
             }
             _ => None,
         };
@@ -4702,6 +4728,29 @@ mod tests {
         let orig = rect(1440.0, 800.0, 1600.0, 1000.0);
         let drag = Drag::Resize { start: Pos2::new(1437.0, 900.0), orig, hx: -1, hy: 0 };
         assert_eq!(drag.monitor(&monitors), Some(monitors[0]));
+        // With large display scaling a handle can be grabbed from further off.
+        let orig = rect(1000.0, 800.0, 1440.0, 1000.0);
+        let drag = Drag::Resize { start: Pos2::new(1454.0, 900.0), orig, hx: 1, hy: 0 };
+        assert_eq!(drag.monitor(&monitors), Some(monitors[1]));
+    }
+
+    #[test]
+    fn clicking_an_edge_from_across_the_border_leaves_it_alone() {
+        let monitors = uneven_monitors();
+        let all = rect(0.0, 0.0, 4000.0, 2560.0);
+        let orig = rect(1000.0, 800.0, 1437.0, 1000.0);
+        let m = monitors[1];
+        let drag = Drag::Resize { start: Pos2::new(1441.0, 900.0), orig, hx: 1, hy: 0 }.kept_on(m);
+        let at = |x: f32| {
+            let (drag, p) = drag.reach_edges(Pos2::new(x, 900.0), &monitors, Some(m));
+            drag.apply(p, Modifiers::NONE, all)
+        };
+        // Where it was pressed, and where the pointer is then put.
+        for x in [1441.0, 1439.0, 1438.9999] {
+            assert_eq!(at(x), orig);
+        }
+        // From there the edge follows the pointer.
+        assert_eq!(at(1419.0).max.x, 1417.0);
     }
 
     #[test]
