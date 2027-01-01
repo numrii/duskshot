@@ -661,6 +661,7 @@ unsafe extern "system" fn pump_guard(
         match msg {
             WM_MOUSEMOVE => {
                 bump(|s| s.moves += 1);
+                RawMouse::on_move();
                 let now = Instant::now();
                 let too_soon = LAST_FORWARDED
                     .get()
@@ -2170,14 +2171,9 @@ impl Overlay {
     /// or let it go when the drag is over or has pushed through the edge.
     fn update_hold(&mut self, ctx: &egui::Context, pointer: Option<Pos2>) {
         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-        let (moved, touch, now) = ctx.input(|i| {
-            let any = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
-            (
-                any(|e| matches!(e, egui::Event::PointerMoved(_))),
-                any(|e| matches!(e, egui::Event::Touch { .. })),
-                i.time,
-            )
-        });
+        let (touch, now) =
+            ctx.input(|i| (i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })), i.time));
+        let moved = RawMouse::take_moved();
         if !matches!(self.action, Some(Action::Region(_))) {
             self.hold = None;
         }

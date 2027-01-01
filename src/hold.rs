@@ -27,8 +27,8 @@ const PUSH: f32 = 200.0;
 const SETTLE: f64 = 0.15;
 /// A pause this long (seconds) ends a push; the next one starts from nothing.
 const PAUSE: f64 = 0.25;
-/// Frames in which the pointer slides along the edge without the mouse reporting any
-/// motion, after which whatever moves it is taken not to be a mouse.
+/// Frames in which something moves the pointer, or tries to, without the mouse reporting
+/// any motion, after which whatever it is is taken not to be a mouse.
 const SILENT_FRAMES: u8 = 10;
 /// Slack for positions that went through egui's points and back.
 const ROUNDING: f32 = 0.01;
@@ -76,8 +76,9 @@ impl Hold {
         !self.crossed && self.was_at != (0, 0)
     }
 
-    /// Per frame: the pointer is at `p`, `moved` there since the last frame or not, and
-    /// the mouse reported `motion`. A pen, a remote session or a virtual machine only
+    /// Per frame: the pointer is at `p`, something `moved` it since the last frame or not
+    /// (even if it was held in place, see `RawMouse::take_moved`), and the mouse reported
+    /// `motion`. A pen, a remote session or a virtual machine only
     /// says where the pointer is and could never push through, so it is let go.
     pub fn frame(&mut self, p: Pos2, moved: bool, motion: Option<Motion>, now: f64) {
         match motion {
@@ -107,11 +108,19 @@ impl Hold {
         if at == (0, 0) || now - self.pushed_at > PAUSE {
             self.push = 0.0;
         }
-        // Only movement made while already against the edge, and more outward than along
-        // it, so neither arriving fast nor sliding along the edge counts as a push.
+        // Only movement made while already against the edge, so arriving fast does not
+        // count as a push. Nor does sliding along the edge: what goes outward counts in
+        // full when it is as much as what goes along it, less and less below that, and
+        // not at all from half as much.
         let outward = |at: i8, was: i8, d: f32, along: f32| {
             let out = d * f32::from(at);
-            if at == 0 || at != was || (out > 0.0 && out <= along.abs()) { 0.0 } else { out }
+            if at == 0 || at != was {
+                0.0
+            } else if out > 0.0 && out < along.abs() {
+                out * (2.0 * out / along.abs() - 1.0).max(0.0)
+            } else {
+                out
+            }
         };
         let out = if now - self.arrived < SETTLE {
             0.0
@@ -180,6 +189,7 @@ pub struct Motion {
 
 thread_local! {
     static MOTION: Cell<Option<Motion>> = const { Cell::new(None) };
+    static MOVED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The mouse's own motion, sent to a window as `WM_INPUT` while switched on.
@@ -230,6 +240,18 @@ impl RawMouse {
     /// The motion since the last call, in pointer pixels, if the mouse reported any.
     pub fn take(&self) -> Option<Motion> {
         MOTION.take().map(|m| Motion { by: m.by * self.factor, ..m })
+    }
+
+    /// Whether a `WM_MOUSEMOVE` arrived since the last call. Windows sends one even when
+    /// the pointer is held where it was, which the app itself is not told about: all there
+    /// is to see of a program that sets the pointer's position and pushes at an edge.
+    pub fn take_moved() -> bool {
+        MOVED.take()
+    }
+
+    /// A `WM_MOUSEMOVE` message arrived.
+    pub fn on_move() {
+        MOVED.set(true);
     }
 
     /// A `WM_INPUT` message arrived: add up what it says.
@@ -324,6 +346,25 @@ mod tests {
     }
 
     #[test]
+    fn a_diagonal_push_crosses_too() {
+        let frames = |x: f32, y: f32| {
+            let mut hold = portrait();
+            hold.frame(pos2(1439.0, 400.0), true, None, 1.0);
+            (0..50).find(|&i| {
+                hold.frame(pos2(1439.0, 400.0 + i as f32), true, by(x, y), 1.2 + f64::from(i) * 0.01);
+                hold.crossed
+            })
+        };
+        // Straight, at 45 and at 50 degrees: the steeper, the longer it takes.
+        assert_eq!(frames(40.0, 0.0), Some(4));
+        assert_eq!(frames(40.0, 40.0), Some(4));
+        assert_eq!(frames(40.0, 48.0), Some(7));
+        assert_eq!(frames(40.0, -48.0), Some(7));
+        // Mostly along the edge.
+        assert_eq!(frames(40.0, 90.0), None);
+    }
+
+    #[test]
     fn nudges_sliding_and_outer_edges_do_not_cross() {
         let mut hold = portrait();
         // Small nudges with pauses between never add up.
@@ -360,6 +401,13 @@ mod tests {
         for i in 0..=SILENT_FRAMES {
             assert!(!hold.crossed);
             hold.frame(edge(i), true, None, 1.0);
+        }
+        assert!(hold.crossed);
+        // Nor does a program that sets the position, pushing straight at the edge.
+        let mut hold = portrait();
+        for _ in 0..=SILENT_FRAMES {
+            assert!(!hold.crossed);
+            hold.frame(edge(0), true, None, 1.0);
         }
         assert!(hold.crossed);
         // A mouse resting against the edge stays held.
