@@ -69,6 +69,16 @@ video alone without audio or trimming is roughly two and a half to three and a h
 
 ## Done
 
+- Version 1.8.0:
+  - With several monitors, drawing or resizing a region stops at the edge of the
+    monitor until the pointer is clearly past it, and the region no longer jumps where
+    monitors do not line up.
+  - Ctrl snaps only to edges on the monitors the region is on.
+  - Two settings under Advanced, off by default: keeping a capture ready so captures
+    open sooner, and writing performance logs. Logs now go beside the exe.
+  - A long default save folder no longer stretches the settings window's contents out of
+    view.
+  - An opened image's window has a drop shadow.
 - Version 1.7.2:
   - Drawing a selection from the top-left corner of the screen no longer makes the
     capture window shrink and jump back, and the screenshot is no longer drawn one
