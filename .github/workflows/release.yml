@@ -5,7 +5,7 @@
 #
 # The exes are built here on GitHub's machines from the tagged commit, not on anyone's
 # own computer. Each one gets a build provenance attestation, which anyone can check with
-#   gh attestation verify duskshot-restrictive-1.2.3.exe --repo numrii/duskshot
+#   gh attestation verify duskshot.exe --repo numrii/duskshot
 name: Release
 
 on:
@@ -54,8 +54,10 @@ jobs:
       - name: Collect the files
         run: |
           New-Item -ItemType Directory out | Out-Null
-          Copy-Item target/release/duskshot.exe "out/duskshot-restrictive-$env:VERSION.exe"
-          Copy-Item target/personal/release/duskshot.exe "out/duskshot-personal-$env:VERSION.exe"
+          # No version in the names: a new one then replaces the old file, and whatever
+          # points to it (starting with Windows, shortcuts) keeps working.
+          Copy-Item target/personal/release/duskshot.exe out/duskshot.exe
+          Copy-Item target/release/duskshot.exe out/duskshot-restrictive.exe
           Get-ChildItem out/*.exe | ForEach-Object {
             "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
           } | Set-Content out/SHA256SUMS.txt

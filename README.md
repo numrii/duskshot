@@ -13,8 +13,10 @@ Get an exe from the [Releases page](https://github.com/numrii/duskshot/releases/
 and run it from any folder you can write to. There are two builds (see
 [Builds](#builds)):
 
-- `duskshot-restrictive-<version>.exe`: changes nothing outside its own folder.
-- `duskshot-personal-<version>.exe`: adds a few registry-based conveniences.
+- `duskshot.exe`: the personal build, with a few registry-based conveniences.
+- `duskshot-restrictive.exe`: changes nothing outside its own folder.
+
+To update, replace the exe with the new one.
 
 The exes are built by GitHub Actions from the tagged source and listed in
 `SHA256SUMS.txt`. They are not code-signed, so Windows SmartScreen may warn on first
@@ -22,7 +24,7 @@ run (More info → Run anyway). To verify a download with the
 [GitHub CLI](https://cli.github.com):
 
 ```
-gh attestation verify duskshot-restrictive-<version>.exe --repo numrii/duskshot
+gh attestation verify duskshot.exe --repo numrii/duskshot
 ```
 
 ## Usage
