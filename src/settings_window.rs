@@ -782,6 +782,18 @@ impl SettingsApp {
         let mut preview = SaveOptions::from_settings(&self.settings);
         preview.format = Format::from(self.settings.save.format);
         ui.label(RichText::new(preview.file_name()).color(weak).small());
+
+        section(ui, "Advanced");
+        ui.checkbox(&mut self.settings.prestart, "Keep a capture ready").on_hover_text(
+            "Keeps one capture process started and waiting in the background, with no window \
+             (a few MB), so a capture opens sooner. Helps most where antivirus software \
+             checks every program as it starts.",
+        );
+        ui.checkbox(&mut self.settings.logs, "Write performance logs").on_hover_text(
+            "Logs memory, CPU and timings to duskshot-perf.log and duskshot-trace.log, to find \
+             out why captures are slow. Nothing in them is sent anywhere.",
+        );
+        hint(ui, "Logs go beside duskshot.exe, or to the temp folder if that folder can't be written.");
         ui.add_space(8.0);
     }
 }

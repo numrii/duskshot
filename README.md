@@ -70,7 +70,9 @@ Settings covers shortcuts, default colours, theme, save format, folder and file-
 template (`{date}`, `{time}`, `{counter}` and more), and which tools appear in the
 toolbar. Off by default: including the mouse cursor, confirming before discarding
 annotations, and keeping the last capture in memory for a set time so it can be
-reopened.
+reopened. Under Advanced, also off by default: keeping a capture process started and
+waiting so captures open sooner, and writing performance logs (see
+[Performance logging](#performance-logging)).
 
 ## Builds
 
@@ -82,7 +84,7 @@ write outside their own folder:
 | --- | --- | --- |
 | Settings | `duskshot.toml` beside the exe | Same; falls back to `%APPDATA%\Duskshot` if the folder is read-only |
 | Registry | Never written | Only when you tick these, under `HKCU`: free a Win+ shortcut, start with Windows, list under Explorer's Open with |
-| Logs | Only with `--trace` (see [Performance logging](#performance-logging)) | Same |
+| Logs | Only with Write performance logs on, or `--trace`: beside the exe, else in `%TEMP%` (see [Performance logging](#performance-logging)) | Same |
 
 Neither needs administrator rights. To start the restrictive build with Windows, put a
 shortcut to it in `shell:startup`.
@@ -125,24 +127,25 @@ Cargo features, added with `--features` (several separated by commas):
 | `appdata-fallback` | Settings stored in `%APPDATA%\Duskshot` when the exe's folder cannot be written |
 | `autostart` | A "Start with Windows" setting, in the current user's `Run` registry key |
 | `open-with` | A setting that offers Duskshot under Explorer's "Open with" for PNG and JPEG files |
-| `prestart` | Experimental, in no release. The tray keeps one capture process started and waiting with no window (a few MB) and hands it the next capture, then starts a new one once that capture closes. Starting the process, and any antivirus check of it, then happens before the shortcut is pressed. |
 
-For example, the restrictive build with `prestart`, kept apart from the normal one:
+### Keep a capture ready
 
-```
-cargo build --release --locked --features prestart --target-dir target/prestart
-```
-
-With `--trace`, the launch table from `scripts\perf-summary.ps1` marks captures handed
-to a waiting process as `warm`.
+With this setting on (Settings, Advanced), the tray keeps one capture process started
+and waiting with no window (a few MB) and hands it the next capture, then starts a new
+one once that capture closes. Starting the process, and any antivirus check of it, then
+happens before the shortcut is pressed. With logging on, the launch table from
+`scripts\perf-summary.ps1` marks captures handed to a waiting process as `warm`.
 
 ### Performance logging
 
-Both builds accept these when started (the tray passes them on to every capture):
+The Write performance logs setting (Settings, Advanced) turns on what `--trace` does,
+for the tray and every capture. The logs go beside the exe, or to `%TEMP%` if the exe's
+folder cannot be written. Both builds also accept these when started (the tray passes
+them on to every capture):
 
-- `--trace`: logs memory, CPU, handles and GPU memory to `%TEMP%\duskshot-perf.log`,
-  along with launch timings (shortcut, process created, program started), and frame
-  timings to `%TEMP%\duskshot-trace.log`. The trace log also has `scaling` lines: each
+- `--trace`: logs memory, CPU, handles and GPU memory to `duskshot-perf.log`, along
+  with launch timings (shortcut, process created, program started), and frame timings
+  to `duskshot-trace.log`. The trace log also has `scaling` lines: each
   monitor's display scaling, and the capture window's size against the size its frame
   is drawn at, marked `MISMATCH` when they differ (which shows as a blurry preview), and
   `DPI-MISMATCH` when the frame is drawn at another scale than the window's. A

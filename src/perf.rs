@@ -1,5 +1,6 @@
-//! Resource log for `--trace`: memory, CPU, handles and GPU memory, one line per sample,
-//! appended to `duskshot-perf.log` in the temp folder.
+//! Resource log for `--trace` or the "Write performance logs" setting: memory, CPU,
+//! handles and GPU memory, one line per sample, appended to `duskshot-perf.log` in the
+//! log folder (see `log_dir`).
 //!
 //! Made for comparing versions and finding leaks, not for watching the app live, so it
 //! samples at moments that can be compared from run to run: the tray at start, after each
@@ -12,14 +13,15 @@
 //! The tray never asks for GPU memory: it holds no GPU resources, and asking would load
 //! the graphics libraries into it and change what is being measured.
 //!
-//! Both builds can log, and only do when started with `--trace`, so a slow start can be
-//! measured on the machine where it happens. `--trace-cycles N` (see `daemon::cycles`)
+//! Both builds can log, and only do when started with `--trace` or with the setting on,
+//! so a slow start can be measured on the machine where it happens. `--trace-cycles N` (see `daemon::cycles`)
 //! opens and closes the capture window N times for numbers that compare across versions;
 //! `scripts/perf-summary.ps1` sums a log up.
 
 use std::fs::File;
 use std::io::Write;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,10 +33,47 @@ const OPEN_EVERY: Duration = Duration::from_secs(10);
 /// How often the tray samples while idle.
 pub const IDLE_EVERY: Duration = Duration::from_secs(60);
 
-/// True when this run logs resources: `--trace` or `--trace-cycles`.
+/// True when this run logs resources: `--trace`, `--trace-cycles`, or the "Write
+/// performance logs" setting.
 pub fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::args().any(|a| a == "--trace" || a == "--trace-cycles"))
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::args().any(|a| a == "--trace" || a == "--trace-cycles"))
+        || by_setting().load(Ordering::Relaxed)
+}
+
+/// True when the capture window writes its detailed trace log too: `--trace`, or the
+/// setting. (`--trace-cycles` alone logs resources only.)
+pub fn detailed() -> bool {
+    static FLAG: OnceLock<bool> = OnceLock::new();
+    *FLAG.get_or_init(|| std::env::args().any(|a| a == "--trace")) || by_setting().load(Ordering::Relaxed)
+}
+
+/// The "Write performance logs" setting, read once when first needed. The tray, which
+/// runs on, is told when it changes (`set_from_settings`); every other process reads it
+/// as it starts.
+fn by_setting() -> &'static AtomicBool {
+    static ON: OnceLock<AtomicBool> = OnceLock::new();
+    ON.get_or_init(|| AtomicBool::new(crate::settings::Settings::load().logs))
+}
+
+/// The "Write performance logs" setting changed to `on`.
+pub fn set_from_settings(on: bool) {
+    by_setting().store(on, Ordering::Relaxed);
+}
+
+/// Where the logs go: beside the exe, like the settings, or the temp folder if that
+/// folder cannot be written (the exe in Program Files, say). Settled once per process,
+/// by opening the resource log there.
+pub fn log_dir() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let beside_exe = std::env::current_exe().ok().and_then(|exe| exe.parent().map(PathBuf::from));
+        beside_exe
+            .filter(|dir| {
+                std::fs::OpenOptions::new().create(true).append(true).open(dir.join("duskshot-perf.log")).is_ok()
+            })
+            .unwrap_or_else(std::env::temp_dir)
+    })
 }
 
 /// True when the capture window should close by itself once it is on screen
@@ -46,7 +85,7 @@ pub fn autoclose() -> bool {
 fn sink() -> Option<&'static Mutex<File>> {
     static SINK: OnceLock<Option<Mutex<File>>> = OnceLock::new();
     SINK.get_or_init(|| {
-        let path = std::env::temp_dir().join("duskshot-perf.log");
+        let path = log_dir().join("duskshot-perf.log");
         // Appended, not replaced: the tray and every capture window write to the same
         // log, and a log that spans versions is the point.
         let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
@@ -69,7 +108,7 @@ fn role() -> &'static str {
         } else if has("--trace-cycles") && !has("--trace-autoclose") {
             "cycles"
         } else if ["--capture", "--reopen", "--clipboard", "--open"].iter().any(|f| has(f))
-            || cfg!(feature = "prestart") && has("--wait")
+            || has("--wait")
             || args.iter().any(|a| !a.starts_with("--"))
         {
             "overlay"

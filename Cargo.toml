@@ -22,10 +22,6 @@ autostart = []
 # A setting that offers Duskshot under Explorer's "Open with" for PNG and JPEG files,
 # stored under the current user's HKCU\Software\Classes registry key.
 open-with = []
-# The tray keeps one capture process started and waiting (no window, a few MB) and
-# hands it the next capture, so starting the process is not on the path from shortcut
-# to window. An experiment for slow starts caused by antivirus checks of new processes.
-prestart = []
 
 [dependencies]
 arboard = "3.7.0"
@@ -54,7 +50,7 @@ ttf-parser = "0.25.1"
 # (for monitors showing HDR) and Windows' own offline text recognition (OCR). Already in
 # the build through other crates.
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Media_Ocr", "Graphics_Imaging", "Storage_Streams", "Foundation_Collections"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_ProcessStatus", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_Security", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_Graphics_Dwm", "Win32_UI_Shell", "Win32_UI_Controls", "Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_ProcessStatus", "Win32_Storage_FileSystem"] }
 winit = "0.30"
 xcap = "0.9.10"
 

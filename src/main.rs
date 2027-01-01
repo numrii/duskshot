@@ -67,12 +67,10 @@ fn main() -> AnyResult<()> {
         perf::mark_at("main", main_ms);
     }
 
-    #[allow(unused_mut)]
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // `--wait` (the `prestart` build): started ahead of time by the tray, wait here
-    // until it sends the mode to start in, one line on standard input. Ending input
-    // without one (the tray quit) ends this process.
-    #[cfg(feature = "prestart")]
+    // `--wait` (the "Keep a capture ready" setting): started ahead of time by the tray,
+    // wait here until it sends the mode to start in, one line on standard input. Ending
+    // input without one (the tray quit, or no longer wants it) ends this process.
     if args.iter().any(|a| a == "--wait") {
         // Windows shows the busy "app starting" pointer for a new program until it
         // checks its message queue or two seconds pass. Check it once now, so waiting

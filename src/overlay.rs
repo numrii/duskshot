@@ -16,7 +16,10 @@ use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT, RDW_UPDATENOW};
-use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED,
+};
+use windows_sys::Win32::UI::Controls::MARGINS;
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -49,12 +52,13 @@ use crate::AnyResult;
 const GRAB_TOLERANCE: f32 = 6.0;
 const HANDLE_SIZE: f32 = 7.0;
 
-/// Where trace lines go: `--trace` writes `duskshot-trace.log` in the temp folder,
-/// the `DUSKSHOT_TRACE` environment variable writes to stderr. `None` = tracing off.
+/// Where trace lines go: `--trace` or the "Write performance logs" setting writes
+/// `duskshot-trace.log` in the log folder (see `perf::log_dir`), the `DUSKSHOT_TRACE`
+/// environment variable writes to stderr. `None` = tracing off.
 fn trace_sink() -> Option<&'static Mutex<Box<dyn Write + Send>>> {
     static SINK: OnceLock<Option<Mutex<Box<dyn Write + Send>>>> = OnceLock::new();
     SINK.get_or_init(|| {
-        if std::env::args().any(|a| a == "--trace") {
+        if crate::perf::detailed() {
             let file = open_trace_log()?;
             Some(Mutex::new(Box::new(std::io::LineWriter::new(file)) as Box<dyn Write + Send>))
         } else if std::env::var_os("DUSKSHOT_TRACE").is_some() {
@@ -71,13 +75,13 @@ const TRACE_LOG_LIMIT: u64 = 10 << 20;
 /// How many set-aside trace logs are kept, newest first.
 const TRACE_LOGS_KEPT: usize = 5;
 
-/// Open `duskshot-trace.log` in the temp folder to add to. It is appended to, so a slow
+/// Open `duskshot-trace.log` in the log folder to add to. It is appended to, so a slow
 /// capture's lines are still there to send in later. Past `TRACE_LOG_LIMIT` it is renamed
 /// to `duskshot-trace-<time_ms>-<pid>.log`, a name no other process picks, and a new one
 /// is started; the `TRACE_LOGS_KEPT` newest of those are kept. Each capture begins with
 /// a header line that matches it to its rows in `duskshot-perf.log`.
 fn open_trace_log() -> Option<std::fs::File> {
-    let dir = std::env::temp_dir();
+    let dir = crate::perf::log_dir();
     let path = dir.join("duskshot-trace.log");
     let now = crate::perf::now_ms();
     let pid = std::process::id();
@@ -88,7 +92,7 @@ fn open_trace_log() -> Option<std::fs::File> {
         match std::fs::rename(&path, dir.join(format!("duskshot-trace-{now}-{pid}.log"))) {
             Ok(()) => {
                 // The names start with the time, so they sort oldest first.
-                let mut old: Vec<_> = std::fs::read_dir(&dir)
+                let mut old: Vec<_> = std::fs::read_dir(dir)
                     .into_iter()
                     .flatten()
                     .flatten()
@@ -709,9 +713,10 @@ unsafe extern "system" fn pump_guard(
                     DefSubclassProc(hwnd, WM_MOUSEMOVE, w, at);
                 }
             }
-            // Client area right to the edges: the proposed window rectangle is left as
-            // the client rectangle. Only for a real calculation (wparam set).
-            WM_NCCALCSIZE if wparam != 0 => return 0,
+            // Client area right to the edges: whatever rectangle Windows proposes (the
+            // window RECT when wparam is 0, `rgrc[0]` otherwise) is left as the client
+            // rectangle, so client and window are the same either way.
+            WM_NCCALCSIZE => return 0,
             // No edge, corner or caption anywhere: every pixel is the capture's.
             WM_NCHITTEST => return HTCLIENT as LRESULT,
             WM_NCDESTROY => {
@@ -1640,26 +1645,40 @@ impl Overlay {
         }
         overlay.persist_recent = true;
         if let Some(hwnd) = overlay.hwnd {
-            // Switch off the window's fade-in. During that animation the live desktop
-            // shows through the frozen capture, which looks like ghosting when
-            // something on screen is moving. The window is still hidden at this point.
-            let disable: i32 = 1;
-            unsafe {
-                SetWindowSubclass(hwnd, Some(pump_guard), MOUSE_THROTTLE_ID, 0);
-                DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_TRANSITIONS_FORCEDISABLED as u32,
-                    std::ptr::from_ref(&disable).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-            }
-        }
-        overlay.cover_desktop(true);
-        if let Some(hwnd) = overlay.hwnd {
+            overlay.adopt_window(hwnd);
             unsafe { SetForegroundWindow(hwnd) };
         }
         overlay.trace_monitor_scaling();
         overlay
+    }
+
+    /// Set up the overlay's window, once its handle is known: whole-window client area
+    /// and the mouse-move throttle (`pump_guard`), no fade-in, a shadow for an opened
+    /// image, and the window moved over the desktop with its frame worked out again.
+    fn adopt_window(&mut self, hwnd: HWND) {
+        self.hwnd = Some(hwnd);
+        unsafe {
+            SetWindowSubclass(hwnd, Some(pump_guard), MOUSE_THROTTLE_ID, 0);
+            // Switch off the window's fade-in. During that animation the live desktop
+            // shows through the frozen capture, which looks like ghosting when
+            // something on screen is moving.
+            let disable: i32 = 1;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED as u32,
+                std::ptr::from_ref(&disable).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+            // An opened image may sit in a window smaller than its monitor, so give it
+            // the DWM drop shadow that marks its edges. With no non-client area left
+            // (see `pump_guard`), the DWM draws one only for a frame extended into the
+            // client area. A capture covers the whole desktop: its shadow is off screen.
+            if self.desktop.opened.is_some() {
+                let margins = MARGINS { cxLeftWidth: 1, cxRightWidth: 1, cyTopHeight: 1, cyBottomHeight: 1 };
+                DwmExtendFrameIntoClientArea(hwnd, &margins);
+            }
+        }
+        self.cover_desktop(true);
     }
 
     /// With `--trace`: each captured monitor's place, size and display scaling.
@@ -3802,7 +3821,10 @@ impl eframe::App for Overlay {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.hwnd.is_none() {
-            self.hwnd = hwnd_of(frame);
+            // Not known when the window was created: set it up now instead.
+            if let Some(hwnd) = hwnd_of(frame) {
+                self.adopt_window(hwnd);
+            }
         }
         let moved = self.cover_desktop(false);
         if moved {

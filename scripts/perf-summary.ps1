@@ -1,6 +1,8 @@
-# Sums up duskshot-perf.log, the resource log `--trace` writes (see src/perf.rs).
+# Sums up duskshot-perf.log, the resource log `--trace` or the "Write performance logs"
+# setting writes (see src/perf.rs). It is written beside duskshot.exe, or in the temp
+# folder when that folder cannot be written.
 #
-#   scripts\perf-summary.ps1                  the log in the temp folder
+#   scripts\perf-summary.ps1                  the log in this folder, else the temp folder
 #   scripts\perf-summary.ps1 path\to\perf.log another one
 #
 # For each run of the tray or of `--trace-cycles`: memory and handles at its first and
@@ -10,9 +12,13 @@
 # captures started by a tray that logs timing marks: where the time went from the
 # shortcut until the window was on screen.
 
-param([string]$Path = (Join-Path $env:TEMP 'duskshot-perf.log'))
+param([string]$Path)
 
-if (-not (Test-Path $Path)) { Write-Error "No log at $Path. Run Duskshot with --trace first."; exit 1 }
+if (-not $Path) {
+    $Path = @('duskshot-perf.log', (Join-Path $env:TEMP 'duskshot-perf.log')) | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if (-not $Path) { Write-Error "No duskshot-perf.log here or in the temp folder. Turn on Write performance logs, or run Duskshot with --trace, first."; exit 1 }
+}
+if (-not (Test-Path $Path)) { Write-Error "No log at $Path. Turn on Write performance logs, or run Duskshot with --trace, first."; exit 1 }
 $all = Import-Csv $Path
 # Timing marks (launch, spawned, created, main) have only a time; the rest are samples.
 $marks = $all | Where-Object sample_us -eq '' | ForEach-Object { $_.time_ms = [double]$_.time_ms; $_ }
@@ -79,7 +85,7 @@ if ($windows) {
 #   to_main     created -> the program's own code started (loading the exe and its libraries)
 #   to_start    main -> the capture began
 #   to_shown    start -> the window was on screen
-# A process the `prestart` build started ahead of time (warm) was usually created long
+# A process started ahead of time by "Keep a capture ready" (warm) was usually created long
 # before the shortcut, so it has no to_created, in_spawn or to_main; instead:
 #   to_go       shortcut -> the waiting process got the request (more than a few ms
 #               means it was still starting up when the shortcut came)

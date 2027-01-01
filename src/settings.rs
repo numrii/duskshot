@@ -48,6 +48,11 @@ pub struct Settings {
     pub confirm_discard: bool,
     /// How much the box beside the selection explains about the current tool.
     pub help_level: crate::help::HelpLevel,
+    /// Keep a capture process started and waiting, so the next capture skips starting
+    /// one (see `daemon::prestart`).
+    pub prestart: bool,
+    /// Write performance logs, as `--trace` does (see `perf`).
+    pub logs: bool,
     pub save: SaveSettings,
     pub frame: FrameSettings,
     pub guides: GuideSettings,
@@ -213,6 +218,8 @@ impl Default for Settings {
             include_cursor: false,
             confirm_discard: false,
             help_level: crate::help::HelpLevel::Off,
+            prestart: false,
+            logs: false,
             save: SaveSettings::default(),
             frame: FrameSettings::default(),
             guides: GuideSettings::default(),
@@ -808,6 +815,9 @@ mod tests {
         let d = Settings::default();
         assert!(!d.include_cursor && !d.confirm_discard);
         assert!(!d.frame.border && !d.frame.shadow);
+        assert!(!d.prestart && !d.logs);
+        let a = Settings::from_toml("prestart = true\nlogs = true");
+        assert!(a.prestart && a.logs);
         let f = Settings::from_toml(
             "include_cursor = true\n[frame]\nborder = true\nborder_width = 99\nborder_color = \"#102030\"\nborder_style = \"dash-dot\"\nshadow = true",
         );

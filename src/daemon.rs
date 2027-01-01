@@ -143,19 +143,19 @@ pub fn run() -> AnyResult<()> {
     }
 
     apply_hotkey(&hotkeys, &active, &items, &tray);
-    #[cfg(feature = "prestart")]
+    overlay.lock().unwrap().prestart = Settings::load().prestart;
     {
         let overlay = overlay.clone();
         std::thread::spawn(move || keep_one_waiting(&overlay));
     }
     let mut settings_open = false;
     crate::perf::sample("ready");
-    if crate::perf::enabled() {
-        std::thread::spawn(|| loop {
-            std::thread::sleep(crate::perf::IDLE_EVERY);
-            crate::perf::sample("idle");
-        });
-    }
+    // Logging can be switched on in the settings at any time, so this always runs;
+    // `sample` does nothing while it is off.
+    std::thread::spawn(|| loop {
+        std::thread::sleep(crate::perf::IDLE_EVERY);
+        crate::perf::sample("idle");
+    });
 
     // The tray icon and the hotkey both deliver their events through this thread's
     // Win32 message queue, so pump it until Quit posts WM_QUIT.
@@ -177,11 +177,23 @@ pub fn run() -> AnyResult<()> {
                 WM_SETTINGS_CLOSED if msg.hwnd.is_null() => {
                     settings_open = false;
                     apply_hotkey(&hotkeys, &active, &items, &tray);
+                    let settings = Settings::load();
+                    crate::perf::set_from_settings(settings.logs);
                     crate::perf::sample("settings closed");
+                    let mut c = overlay.lock().unwrap();
                     // Reopen last capture switched off: let go of a kept capture now,
                     // rather than when its time would have run out.
-                    if Settings::load().keep_minutes == 0 {
-                        overlay.lock().unwrap().kept = None;
+                    if settings.keep_minutes == 0 {
+                        c.kept = None;
+                    }
+                    // A waiting process read the settings it logs by when it started:
+                    // let it go (its input closes, so it exits) and, if one is still
+                    // wanted, start a new one.
+                    c.prestart = settings.prestart;
+                    c.waiting = None;
+                    if settings.prestart {
+                        let overlay = overlay.clone();
+                        std::thread::spawn(move || prestart(&overlay));
                     }
                 }
                 _ => {
@@ -296,12 +308,12 @@ struct Captures {
     timer: bool,
     /// Wakes that thread when `kept` changes.
     kept_changed: Arc<Condvar>,
+    /// Whether to keep a capture process waiting (the "Keep a capture ready" setting).
+    prestart: bool,
     /// A capture process started ahead of time, waiting to be told what to do (see
     /// `prestart`).
-    #[cfg(feature = "prestart")]
     waiting: Option<Child>,
     /// Whether `prestart` is starting one now.
-    #[cfg(feature = "prestart")]
     starting: bool,
 }
 
@@ -425,17 +437,14 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>, pressed:
         return;
     }
     let reopening = bytes.is_some();
-    // The `prestart` build hands the request to the process waiting for it, if it is
-    // still there; it gets the mode as one line on its standard input.
-    #[cfg(feature = "prestart")]
+    // With "Keep a capture ready" on, the request goes to the process waiting for it,
+    // if it is still there; it gets the mode as one line on its standard input.
     let warm = c.waiting.take().and_then(|mut child| {
         let alive = matches!(child.try_wait(), Ok(None));
         let told = alive
             && child.stdin.as_mut().is_some_and(|input| input.write_all(format!("{mode}\n").as_bytes()).is_ok());
         told.then_some(child)
     });
-    #[cfg(not(feature = "prestart"))]
-    let warm: Option<Child> = None;
     let was_warm = warm.is_some();
     // With `--trace`, time the launch as the tray sees it. An antivirus that checks new
     // processes holds `spawn` until it is done, so a slow scan shows up here.
@@ -472,7 +481,6 @@ fn start_overlay(captures: &Shared, mode: &str, bytes: Option<Vec<u8>>, pressed:
                     // Its output ends when it closes.
                     crate::perf::sample(if kept { "overlay closed kept" } else { "overlay closed" });
                     // Start the next one's process now, while nobody is waiting for it.
-                    #[cfg(feature = "prestart")]
                     prestart(&captures);
                 });
             }
@@ -513,17 +521,16 @@ fn spawn_overlay(mode: &str, stdin: std::process::Stdio) -> std::io::Result<Chil
         .spawn()
 }
 
-/// The `prestart` build: start the next capture's process now, waiting with no window
+/// With "Keep a capture ready" on, start the next capture's process now, waiting with no window
 /// (`--wait`, a few MB) until `start_overlay` tells it what to do. Creating the process,
 /// loading the program and any antivirus check of it then happen before the shortcut
 /// is pressed, not after. If the tray quits first, its input ends and it exits.
-#[cfg(feature = "prestart")]
 fn prestart(captures: &Shared) {
     {
         // One at a time, and only one waiting: checked before starting, so two closes
         // in a row (or a close during the first start) do not both start one.
         let mut c = captures.lock().unwrap();
-        if c.waiting.is_some() || c.starting {
+        if !c.prestart || c.waiting.is_some() || c.starting {
             return;
         }
         c.starting = true;
@@ -533,6 +540,8 @@ fn prestart(captures: &Shared) {
     let mut c = captures.lock().unwrap();
     c.starting = false;
     match spawned {
+        // Switched off while it started: let it go again.
+        Ok(_) if !c.prestart => {}
         Ok(child) => {
             crate::perf::mark_at(&format!("prestart {}", child.id()), began);
             crate::perf::mark(&format!("prestarted {}", child.id()));
@@ -546,14 +555,13 @@ fn prestart(captures: &Shared) {
 }
 
 /// How often the tray checks that its waiting process is still there.
-#[cfg(feature = "prestart")]
 const WAITING_CHECK_EVERY: Duration = Duration::from_secs(30);
 
 /// The tray's side of `prestart`: start the first waiting process, then every
 /// `WAITING_CHECK_EVERY` start a new one if it is gone (ended by an antivirus, say, or
 /// never started) and no capture is open, so the next capture does not fall back to a
-/// cold start. A capture that closes starts the next one itself, sooner.
-#[cfg(feature = "prestart")]
+/// cold start. A capture that closes starts the next one itself, sooner. Does nothing
+/// while the setting is off.
 fn keep_one_waiting(captures: &Shared) {
     loop {
         let needed = {
@@ -564,7 +572,7 @@ fn keep_one_waiting(captures: &Shared) {
                 crate::perf::mark(&format!("waiting gone {}", child.id()));
                 c.waiting = None;
             }
-            c.waiting.is_none() && c.running().is_none()
+            c.prestart && c.waiting.is_none() && c.running().is_none()
         };
         if needed {
             prestart(captures);
@@ -582,7 +590,7 @@ fn keep_one_waiting(captures: &Shared) {
 pub fn cycles(n: u32) -> AnyResult<()> {
     let captures: Shared = Arc::default();
     crate::perf::sample("cycles start");
-    #[cfg(feature = "prestart")]
+    captures.lock().unwrap().prestart = Settings::load().prestart;
     prestart(&captures);
     for i in 1..=n {
         start_overlay(&captures, "--capture", None, crate::perf::now_ms());
