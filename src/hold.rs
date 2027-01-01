@@ -1,0 +1,294 @@
+//! Keeping the pointer on the monitor a region drag started on.
+//!
+//! Where two monitors meet, overshooting by a few pixels would spill the region onto the
+//! next one. Where they do not line up it is worse: there Windows, or a tool such as
+//! DisplayFusion, may move the pointer a long way to get it across, and the region jumps
+//! with it. So during a drag the pointer is confined to its monitor (`Clip`), and a
+//! deliberate push against the edge lets it through for the rest of that drag (`Hold`).
+//! Held in place, the pointer reports no movement, so the push is measured from the
+//! mouse's own motion (`RawMouse`). Those messages come thousands a second from a fast
+//! mouse, so they are only asked for while a drag is up against such an edge.
+
+use std::cell::Cell;
+
+use eframe::egui::{vec2, Pos2, Rect, Vec2};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_REMOVE, RID_INPUT,
+    RIM_TYPEMOUSE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClipCursor};
+
+/// How far the mouse must be pushed against an edge to cross it, in the mouse's own
+/// counts: about 6 mm with an 800 dpi mouse.
+const PUSH: f32 = 200.0;
+/// A pause this long (seconds) ends a push; the next one starts from nothing.
+const PAUSE: f64 = 0.25;
+/// Frames in which the pointer slides along the edge without the mouse reporting any
+/// motion, after which whatever moves it is taken not to be a mouse.
+const SILENT_FRAMES: u8 = 10;
+/// Slack for positions that went through egui's points and back.
+const ROUNDING: f32 = 0.01;
+
+/// Which edge of `lo..hi` the pixel at `v` lies against: -1 = the first pixel, 1 = the
+/// last, 0 = neither.
+pub fn edge_at(v: f32, lo: f32, hi: f32) -> i8 {
+    if v <= lo + ROUNDING {
+        -1
+    } else if v >= hi - 1.0 - ROUNDING {
+        1
+    } else {
+        0
+    }
+}
+
+/// One drag's hold on its monitor.
+pub struct Hold {
+    /// The monitor the drag started on, in desktop pixels.
+    pub monitor: Rect,
+    /// The others.
+    others: Vec<Rect>,
+    /// The edges the pointer was against last frame.
+    was_at: (i8, i8),
+    /// How far the current push has got, and when it last got further.
+    pub push: f32,
+    pushed_at: f64,
+    /// Frames so far without a word from the mouse (see `SILENT_FRAMES`).
+    silent: u8,
+    /// Pushed through: the pointer is free until the drag ends.
+    pub crossed: bool,
+}
+
+impl Hold {
+    pub fn new(monitor: Rect, monitors: &[Rect]) -> Self {
+        let others = monitors.iter().copied().filter(|m| *m != monitor).collect();
+        Self { monitor, others, was_at: (0, 0), push: 0.0, pushed_at: 0.0, silent: 0, crossed: false }
+    }
+
+    /// Whether the pointer is up against an edge with another monitor right beyond it.
+    /// Elsewhere there is nothing to cross onto, and letting go would invite the jump.
+    pub fn at_edge(&self) -> bool {
+        !self.crossed && self.was_at != (0, 0)
+    }
+
+    /// Per frame: the pointer is at `p`, `moved` there since the last frame or not, and
+    /// the mouse reported `motion`. A pen, a remote session or a virtual machine only
+    /// says where the pointer is and could never push through, so it is let go.
+    pub fn frame(&mut self, p: Pos2, moved: bool, motion: Option<Motion>, now: f64) {
+        match motion {
+            Some(Motion { absolute: true, .. }) => self.crossed = true,
+            Some(_) => self.silent = 0,
+            None if moved && self.at_edge() => {
+                self.silent += 1;
+                self.crossed |= self.silent >= SILENT_FRAMES;
+            }
+            None => {}
+        }
+        let motion = motion.map_or(Vec2::ZERO, |m| m.by);
+        let m = self.monitor;
+        // The middle of the pixel `dx`, `dy` further on.
+        let beyond = |dx: i8, dy: i8| {
+            let next = p.round() + vec2(f32::from(dx) + 0.5, f32::from(dy) + 0.5);
+            self.others.iter().any(|o| o.contains(next))
+        };
+        let (x, y) = (edge_at(p.x, m.min.x, m.max.x), edge_at(p.y, m.min.y, m.max.y));
+        let at = (if beyond(x, 0) { x } else { 0 }, if beyond(0, y) { y } else { 0 });
+        if at == (0, 0) || now - self.pushed_at > PAUSE {
+            self.push = 0.0;
+        }
+        // Only movement made while already against the edge, and more outward than along
+        // it, so neither arriving fast nor sliding along the edge counts as a push.
+        let outward = |at: i8, was: i8, d: f32, along: f32| {
+            let out = d * f32::from(at);
+            if at == 0 || at != was || (out > 0.0 && out <= along.abs()) { 0.0 } else { out }
+        };
+        let out = outward(at.0, self.was_at.0, motion.x, motion.y) + outward(at.1, self.was_at.1, motion.y, motion.x);
+        self.push = (self.push + out).max(0.0);
+        if out > 0.0 {
+            self.pushed_at = now;
+        }
+        self.was_at = at;
+        self.crossed |= self.push >= PUSH;
+    }
+}
+
+/// The pointer confined to a rectangle of the screen; let go when dropped.
+#[derive(Default)]
+pub struct Clip {
+    active: bool,
+}
+
+impl Clip {
+    /// Confine the pointer to `area` (screen pixels), or let it go. Cheap to call every
+    /// frame, which puts the limit back if something else lifted it.
+    pub fn set(&mut self, area: Option<RECT>) {
+        match area {
+            Some(want) => unsafe {
+                let mut now: RECT = std::mem::zeroed();
+                let same = GetClipCursor(&mut now) != 0
+                    && (now.left, now.top, now.right, now.bottom) == (want.left, want.top, want.right, want.bottom);
+                if !same {
+                    ClipCursor(&want);
+                }
+                self.active = true;
+            },
+            None if self.active => {
+                unsafe { ClipCursor(std::ptr::null()) };
+                self.active = false;
+            }
+            None => {}
+        }
+    }
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
+/// What the mouse itself reported since last asked.
+#[derive(Clone, Copy, Default)]
+pub struct Motion {
+    /// How far it moved, in its own counts.
+    pub by: Vec2,
+    /// It reports positions instead of movement.
+    pub absolute: bool,
+}
+
+thread_local! {
+    static MOTION: Cell<Option<Motion>> = const { Cell::new(None) };
+}
+
+/// The mouse's own motion, sent to a window as `WM_INPUT` while switched on.
+#[derive(Default)]
+pub struct RawMouse {
+    on: bool,
+}
+
+impl RawMouse {
+    /// Start or stop the messages to `hwnd`.
+    pub fn set(&mut self, hwnd: HWND, on: bool) {
+        if on == self.on {
+            return;
+        }
+        // Generic desktop page, mouse. Removing takes no window.
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2,
+            dwFlags: if on { 0 } else { RIDEV_REMOVE },
+            hwndTarget: if on { hwnd } else { std::ptr::null_mut() },
+        };
+        let done = unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0;
+        // Without it no push could be felt: let the pointer through instead.
+        MOTION.set((on && !done).then_some(Motion { absolute: true, ..Motion::default() }));
+        self.on = on;
+    }
+
+    /// The motion since the last call, if the mouse reported any.
+    pub fn take(&self) -> Option<Motion> {
+        MOTION.take()
+    }
+
+    /// A `WM_INPUT` message arrived: add up what it says.
+    pub fn on_input(lparam: LPARAM) {
+        let mut data: RAWINPUT = unsafe { std::mem::zeroed() };
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let header = size_of::<RAWINPUTHEADER>() as u32;
+        let read = unsafe {
+            GetRawInputData(lparam as _, RID_INPUT, std::ptr::from_mut(&mut data).cast(), &mut size, header)
+        };
+        if read == u32::MAX || read == 0 || data.header.dwType != RIM_TYPEMOUSE {
+            return;
+        }
+        let mouse = unsafe { data.data.mouse };
+        let mut sum = MOTION.get().unwrap_or_default();
+        // MOUSE_MOVE_ABSOLUTE
+        if mouse.usFlags & 1 != 0 {
+            sum.absolute = true;
+        } else {
+            sum.by += vec2(mouse.lLastX as f32, mouse.lLastY as f32);
+        }
+        MOTION.set(Some(sum));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::pos2;
+
+    fn by(x: f32, y: f32) -> Option<Motion> {
+        Some(Motion { by: vec2(x, y), absolute: false })
+    }
+
+    /// A portrait monitor left of a landscape one that starts lower and ends higher.
+    fn portrait() -> Hold {
+        let portrait = Rect::from_min_max(pos2(0.0, 0.0), pos2(1440.0, 2560.0));
+        let landscape = Rect::from_min_max(pos2(1440.0, 336.0), pos2(4000.0, 1776.0));
+        Hold::new(portrait, &[landscape, portrait])
+    }
+
+    #[test]
+    fn a_steady_push_crosses_but_arriving_fast_does_not() {
+        let mut hold = portrait();
+        // A fast flick up to the edge: that frame's motion is the way there.
+        hold.frame(pos2(1439.0, 900.0), true, by(900.0, 0.0), 1.0);
+        assert!(!hold.crossed);
+        for i in 0..4 {
+            assert!(!hold.crossed);
+            hold.frame(pos2(1439.0, 900.0), true, by(50.0, 5.0), 1.0 + f64::from(i) * 0.02);
+        }
+        assert!(hold.crossed);
+        // Free for the rest of the drag.
+        hold.frame(pos2(700.0, 900.0), true, by(-800.0, 0.0), 1.2);
+        assert!(hold.crossed);
+    }
+
+    #[test]
+    fn nudges_sliding_and_outer_edges_do_not_cross() {
+        let mut hold = portrait();
+        // Small nudges with pauses between never add up.
+        for i in 0..20 {
+            hold.frame(pos2(1439.0, 900.0), true, by(30.0, 0.0), f64::from(i) * 0.5);
+        }
+        assert!(!hold.crossed);
+        // Sliding down along the edge, drifting outward.
+        for i in 0..50 {
+            hold.frame(pos2(1439.0, 900.0 + i as f32), true, by(20.0, 40.0), 20.0 + f64::from(i) * 0.01);
+        }
+        assert!(!hold.crossed);
+        // Right edge, but below where the other monitor ends.
+        for i in 0..50 {
+            hold.frame(pos2(1439.0, 1936.0), true, by(40.0, 0.0), 25.0 + f64::from(i) * 0.01);
+        }
+        assert!(!hold.crossed && !hold.at_edge());
+        // No monitor lies further left.
+        for i in 0..50 {
+            hold.frame(pos2(0.0, 900.0), true, by(-40.0, 0.0), 30.0 + f64::from(i) * 0.01);
+        }
+        assert!(!hold.crossed);
+    }
+
+    #[test]
+    fn only_a_mouse_is_held() {
+        let edge = |i: u8| pos2(1439.0, 900.0 + f32::from(i));
+        // A remote session gives positions.
+        let mut hold = portrait();
+        hold.frame(edge(0), true, Some(Motion { absolute: true, ..Motion::default() }), 1.0);
+        assert!(hold.crossed);
+        // A pen gives nothing at all.
+        let mut hold = portrait();
+        for i in 0..=SILENT_FRAMES {
+            assert!(!hold.crossed);
+            hold.frame(edge(i), true, None, 1.0);
+        }
+        assert!(hold.crossed);
+        // A mouse resting against the edge stays held.
+        let mut hold = portrait();
+        for _ in 0..50 {
+            hold.frame(edge(0), false, None, 1.0);
+        }
+        assert!(hold.at_edge());
+    }
+}

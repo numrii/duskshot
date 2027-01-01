@@ -13,11 +13,21 @@ pub const SNAP_DISTANCE: f32 = 10.0;
 pub struct Snap {
     /// Visible top-level windows, front to back, in desktop pixels.
     pub windows: Vec<Rect>,
-    /// Every window and monitor edge, for snapping, sorted by position. Each carries
-    /// its window's place in the stacking order (0 = frontmost; monitors come last),
+    monitors: Vec<Rect>,
+    /// Every window and monitor edge, for snapping, sorted by position.
+    xs: Vec<Edge>,
+    ys: Vec<Edge>,
+}
+
+#[derive(Clone, Copy)]
+struct Edge {
+    at: f32,
+    /// Its window's place in the stacking order (0 = frontmost; monitors come last),
     /// which decides between two edges at the same distance.
-    xs: Vec<(f32, usize)>,
-    ys: Vec<(f32, usize)>,
+    order: usize,
+    /// The monitor it is on. Only a region on that monitor snaps to it; an edge that
+    /// crosses several monitors is listed once for each.
+    monitor: usize,
 }
 
 impl Snap {
@@ -25,13 +35,30 @@ impl Snap {
         let mut xs = Vec::new();
         let mut ys = Vec::new();
         for (order, r) in windows.iter().chain(monitors).enumerate() {
-            xs.extend([(r.left(), order), (r.right(), order)]);
-            ys.extend([(r.top(), order), (r.bottom(), order)]);
+            for (monitor, m) in monitors.iter().enumerate().filter(|(_, m)| overlap(*r, **m)) {
+                let edge = |at| Edge { at, order, monitor };
+                xs.extend([r.left(), r.right()].into_iter().filter(|x| m.x_range().contains(*x)).map(edge));
+                ys.extend([r.top(), r.bottom()].into_iter().filter(|y| m.y_range().contains(*y)).map(edge));
+            }
         }
-        let tidy = |v: &mut Vec<(f32, usize)>| v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let tidy = |v: &mut Vec<Edge>| v.sort_by(|a, b| a.at.total_cmp(&b.at).then(a.order.cmp(&b.order)));
         tidy(&mut xs);
         tidy(&mut ys);
-        Self { windows, xs, ys }
+        Self { windows, monitors: monitors.to_vec(), xs, ys }
+    }
+
+    /// The edge in `sorted` closest to `v`, if within `SNAP_DISTANCE` and on a monitor
+    /// `region` is on. At equal distance the frontmost window's edge wins.
+    fn nearest(&self, sorted: &[Edge], v: f32, region: Rect) -> Option<f32> {
+        // A region just begun may have no width or height yet.
+        let region = Rect::from_min_max(region.min, region.max.max(region.min + eframe::egui::vec2(1.0, 1.0)));
+        let start = sorted.partition_point(|e| e.at < v - SNAP_DISTANCE);
+        let end = sorted.partition_point(|e| e.at <= v + SNAP_DISTANCE);
+        sorted[start..end]
+            .iter()
+            .filter(|e| overlap(region, self.monitors[e.monitor]))
+            .min_by(|a, b| (a.at - v).abs().total_cmp(&(b.at - v).abs()).then(a.order.cmp(&b.order)))
+            .map(|e| e.at)
     }
 
     /// The frontmost window containing `p`.
@@ -44,16 +71,16 @@ impl Snap {
     pub fn edges(&self, r: Rect, left: bool, right: bool, top: bool, bottom: bool) -> Rect {
         let mut out = r;
         if left {
-            out.min.x = nearest(&self.xs, r.min.x).unwrap_or(r.min.x);
+            out.min.x = self.nearest(&self.xs, r.min.x, r).unwrap_or(r.min.x);
         }
         if right {
-            out.max.x = nearest(&self.xs, r.max.x).unwrap_or(r.max.x);
+            out.max.x = self.nearest(&self.xs, r.max.x, r).unwrap_or(r.max.x);
         }
         if top {
-            out.min.y = nearest(&self.ys, r.min.y).unwrap_or(r.min.y);
+            out.min.y = self.nearest(&self.ys, r.min.y, r).unwrap_or(r.min.y);
         }
         if bottom {
-            out.max.y = nearest(&self.ys, r.max.y).unwrap_or(r.max.y);
+            out.max.y = self.nearest(&self.ys, r.max.y, r).unwrap_or(r.max.y);
         }
         if out.width() < 1.0 {
             (out.min.x, out.max.x) = (r.min.x, r.max.x);
@@ -67,10 +94,10 @@ impl Snap {
     /// Shift `r` (keeping its size) so whichever of its edges is closest to a window
     /// or monitor edge lines up with it, separately for each axis.
     pub fn moved(&self, r: Rect) -> Rect {
-        let shift = |lo: f32, hi: f32, edges: &[(f32, usize)]| {
+        let shift = |lo: f32, hi: f32, edges: &[Edge]| {
             [lo, hi]
                 .into_iter()
-                .filter_map(|v| nearest(edges, v).map(|e| e - v))
+                .filter_map(|v| self.nearest(edges, v, r).map(|e| e - v))
                 .min_by(|a, b| a.abs().total_cmp(&b.abs()))
                 .unwrap_or(0.0)
         };
@@ -80,15 +107,16 @@ impl Snap {
     }
 }
 
-/// The edge in `sorted` closest to `v`, if within `SNAP_DISTANCE`. At equal distance
-/// the frontmost window's edge wins.
-fn nearest(sorted: &[(f32, usize)], v: f32) -> Option<f32> {
-    let start = sorted.partition_point(|&(e, _)| e < v - SNAP_DISTANCE);
-    let end = sorted.partition_point(|&(e, _)| e <= v + SNAP_DISTANCE);
-    sorted[start..end]
-        .iter()
-        .min_by(|a, b| (a.0 - v).abs().total_cmp(&(b.0 - v).abs()).then(a.1.cmp(&b.1)))
-        .map(|&(e, _)| e)
+/// Whether `a` and `b` share any pixels; touching edges do not count.
+fn overlap(a: Rect, b: Rect) -> bool {
+    a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
+}
+
+/// Whether a window of this size is one to snap to. Some programs keep a tiny helper
+/// window on screen that shows nothing; windows small one way only (tooltips, toolbars)
+/// are real.
+fn worth_snapping(size: eframe::egui::Vec2) -> bool {
+    size.min_elem() >= 8.0 && size.max_elem() >= 32.0
 }
 
 /// Visible, on-screen top-level windows, front to back, as desktop-pixel rectangles
@@ -133,7 +161,7 @@ pub fn visible_windows(left: i32, top: i32) -> Vec<Rect> {
                 Pos2::new((r.left - left) as f32, (r.top - top) as f32),
                 Pos2::new((r.right - left) as f32, (r.bottom - top) as f32),
             );
-            (rect.width() >= 8.0 && rect.height() >= 8.0).then_some(rect)
+            worth_snapping(rect.size()).then_some(rect)
         })
         .collect()
 }
@@ -202,6 +230,33 @@ mod tests {
         // Bottom 93 is 7 from the window top at 100: both axes snap.
         let r = snap.moved(rect(210.0, 40.0, 405.0, 93.0));
         assert_eq!(r, rect(205.0, 47.0, 400.0, 100.0));
+    }
+
+    #[test]
+    fn snaps_only_to_edges_on_the_regions_monitors() {
+        // A portrait monitor left of a landscape one, with a window on the landscape one.
+        let snap = Snap::new(
+            vec![rect(1600.0, 500.0, 2000.0, 900.0)],
+            &[rect(1440.0, 336.0, 4000.0, 1776.0), rect(0.0, 0.0, 1440.0, 2560.0)],
+        );
+        let all = |r| snap.edges(r, true, true, true, true);
+        // On the portrait monitor, neither the other monitor's top nor its window counts.
+        let r = rect(700.0, 340.0, 900.0, 505.0);
+        assert_eq!(all(r), r);
+        assert_eq!(snap.moved(r), r);
+        // Its own edges do, the shared one included.
+        assert_eq!(all(rect(700.0, 5.0, 1435.0, 505.0)), rect(700.0, 0.0, 1440.0, 505.0));
+        // On the landscape monitor, and across both, they count.
+        assert_eq!(all(rect(1700.0, 340.0, 1900.0, 505.0)), rect(1700.0, 336.0, 1900.0, 500.0));
+        assert_eq!(all(rect(700.0, 340.0, 1900.0, 505.0)), rect(700.0, 336.0, 1900.0, 500.0));
+    }
+
+    #[test]
+    fn tiny_helper_windows_are_left_out() {
+        use eframe::egui::vec2;
+        assert!(!worth_snapping(vec2(16.0, 16.0)));
+        assert!(worth_snapping(vec2(120.0, 20.0)));
+        assert!(worth_snapping(vec2(300.0, 200.0)));
     }
 
     #[test]

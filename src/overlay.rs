@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, KillTimer, SetForegroundWindow, SetTimer, SetWindowPos,
-    HTCLIENT, HWND_TOPMOST, SWP_FRAMECHANGED, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE,
+    HTCLIENT, HWND_TOPMOST, SWP_FRAMECHANGED, WM_INPUT, WM_MOUSEFIRST, WM_MOUSEHWHEEL, WM_MOUSELAST, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER,
 };
 
@@ -38,6 +38,7 @@ use crate::help::{self, HelpLevel};
 use crate::read;
 use crate::save::{self, Format, SaveOptions, QUALITY_HIGH, QUALITY_MEDIUM};
 use crate::settings::{GuideSettings, Settings};
+use crate::hold::{edge_at, Clip, Hold, RawMouse};
 use crate::snap::{self, Snap};
 use crate::text::Layout;
 use crate::tools::{ToolInfo, TOOLS};
@@ -213,7 +214,8 @@ pub fn run(source: Source) -> AnyResult<()> {
     // events can be switched off. With them on, a high-polling-rate mouse floods the
     // message queue with thousands of raw input messages per second; Windows only
     // delivers paint messages when the queue is empty, so repaints starve and anything
-    // being dragged lags far behind the cursor.
+    // being dragged lags far behind the cursor. (`hold` asks for them itself, only while
+    // a drag is up against a monitor's edge.)
     let event_loop = EventLoop::<eframe::UserEvent>::with_user_event().build()?;
     event_loop.listen_device_events(DeviceEvents::Never);
     let mut app = eframe::create_native(
@@ -682,6 +684,16 @@ unsafe extern "system" fn pump_guard(
                 }
                 return result;
             }
+            // The mouse pushing against a monitor's edge (see `hold`): the pointer itself
+            // stands still, so nothing else would bring the next frame.
+            WM_INPUT => {
+                RawMouse::on_input(lparam);
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if LAST_PAINT.get().is_none_or(|last| last.elapsed() >= MAX_PAINT_DELAY) {
+                    RedrawWindow(hwnd, std::ptr::null(), std::ptr::null_mut(), RDW_INTERNALPAINT | RDW_UPDATENOW);
+                }
+                return result;
+            }
             WM_PAINT => {
                 let start = Instant::now();
                 LAST_PAINT.set(Some(start));
@@ -741,6 +753,77 @@ enum Drag {
 }
 
 impl Drag {
+    /// The monitor this drag belongs to. An edge being resized belongs to the monitor its
+    /// own pixels are on, even when it was grabbed from just across the border.
+    fn monitor(self, monitors: &[Rect]) -> Option<Rect> {
+        let at = |p: Pos2| monitors.iter().find(|m| m.min.x <= p.x && p.x < m.max.x && m.min.y <= p.y && p.y < m.max.y).copied();
+        match self {
+            Drag::Create { anchor } => at(anchor),
+            Drag::Move { start, .. } => at(start),
+            Drag::Resize { start, orig, hx, hy } => {
+                let pixel = |h: i8, v: f32, lo: f32, hi: f32| match h {
+                    0 => v,
+                    1.. => hi - 1.0,
+                    _ => lo,
+                };
+                let edge = Pos2::new(
+                    pixel(hx, start.x, orig.min.x, orig.max.x),
+                    pixel(hy, start.y, orig.min.y, orig.max.y),
+                );
+                at(edge).filter(|m| m.distance_to_pos(start) <= 2.0 * GRAB_TOLERANCE).or_else(|| at(start))
+            }
+        }
+    }
+
+    /// The drag and pointer position to apply for the pointer at `p`, so that regions
+    /// reach the very edge of a monitor. The pointer stops on a monitor's last pixel,
+    /// one short of its edge, and a handle may have been grabbed a few pixels off the
+    /// edge it moves. `held`: the monitor the pointer is being kept on.
+    fn reach_edges(self, p: Pos2, monitors: &[Rect], held: Option<Rect>) -> (Self, Pos2) {
+        let inside = |p: Pos2| monitors.iter().find(|m| m.min.x <= p.x && p.x < m.max.x && m.min.y <= p.y && p.y < m.max.y).copied();
+        let p = held.map_or(p, |m| p.clamp(m.min, m.max - vec2(1.0, 1.0)));
+        let Some(m) = held.or_else(|| inside(p)) else { return (self, p) };
+        match self {
+            Drag::Create { mut anchor } => {
+                // A drag up or left from a monitor's last pixel includes that pixel.
+                if let Some(from) = inside(anchor) {
+                    if p.x < anchor.x && edge_at(anchor.x, from.min.x, from.max.x) > 0 {
+                        anchor.x = from.max.x;
+                    }
+                    if p.y < anchor.y && edge_at(anchor.y, from.min.y, from.max.y) > 0 {
+                        anchor.y = from.max.y;
+                    }
+                }
+                let far = |v: f32, anchor: f32, lo: f32, hi: f32| if v >= anchor && edge_at(v, lo, hi) > 0 { hi } else { v };
+                let end = Pos2::new(far(p.x, anchor.x, m.min.x, m.max.x), far(p.y, anchor.y, m.min.y, m.max.y));
+                (Drag::Create { anchor }, end)
+            }
+            Drag::Resize { start, orig, hx, hy } if p != start => {
+                // Worked out for the edge being dragged, then turned back into the
+                // pointer position that puts it there.
+                let axis = |h: i8, v: f32, start: f32, (from, to): (f32, f32), lo: f32, hi: f32| {
+                    if h == 0 || v == start {
+                        return v;
+                    }
+                    let edge = if h > 0 { to } else { from };
+                    let target = match edge_at(v, lo, hi) {
+                        -1 => lo,
+                        1 => hi,
+                        _ if held.is_some() => (edge + v - start).clamp(lo, hi),
+                        _ => edge + v - start,
+                    };
+                    start + target - edge
+                };
+                let end = Pos2::new(
+                    axis(hx, p.x, start.x, (orig.min.x, orig.max.x), m.min.x, m.max.x),
+                    axis(hy, p.y, start.y, (orig.min.y, orig.max.y), m.min.y, m.max.y),
+                );
+                (self, end)
+            }
+            _ => (self, p),
+        }
+    }
+
     /// The selection this drag produces with the pointer at `p`.
     /// Shift constrains (square / aspect ratio / axis), Alt works from the centre.
     fn apply(self, p: Pos2, mods: Modifiers, bounds: Rect) -> Rect {
@@ -1223,6 +1306,10 @@ struct Overlay {
     /// Whether the current region drag has moved far enough to count as a drag (a
     /// click with Ctrl selects the window under it instead).
     drag_moved: bool,
+    /// Keeps a region drag on the monitor it started on (see `hold`).
+    hold: Option<Hold>,
+    clip: Clip,
+    raw_mouse: RawMouse,
 
     tool: Tool,
     /// The tools in the toolbar, in order: those the settings leave switched on.
@@ -1448,6 +1535,9 @@ impl Overlay {
             swatches,
             mods: Modifiers::NONE,
             drag_moved: false,
+            hold: None,
+            clip: Clip::default(),
+            raw_mouse: RawMouse::default(),
             current_monitor: desktop.home,
             ui_monitor: desktop.home,
             desktop,
@@ -1679,6 +1769,7 @@ impl Overlay {
     /// Done: close. Started from the tray with Reopen last capture on, first hand the
     /// tray what it takes to bring this back (see `handoff`).
     fn leave(&mut self, ctx: &egui::Context) {
+        self.clip.set(None);
         if self.handoff {
             // Gone from the screen at once; the capture is packed up after.
             if let Some(hwnd) = self.hwnd {
@@ -2035,7 +2126,54 @@ impl Overlay {
                 self.pending_undo = Some(self.annotations.clone());
             }
         }
+        self.hold = match &action {
+            Action::Region(drag) if self.desktop.opened.is_none() && self.desktop.monitors.len() > 1 => {
+                drag.monitor(&self.desktop.monitors).map(|m| Hold::new(m, &self.desktop.monitors))
+            }
+            _ => None,
+        };
         self.action = Some(action);
+    }
+
+    /// The monitor the pointer is being kept on, if it is.
+    fn held_on(&self) -> Option<Rect> {
+        self.hold.as_ref().filter(|h| !h.crossed).map(|h| h.monitor)
+    }
+
+    /// Per frame, after the drag was handled: keep the pointer on the drag's monitor,
+    /// or let it go when the drag is over or has pushed through the edge.
+    fn update_hold(&mut self, ctx: &egui::Context, pointer: Option<Pos2>) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let (moved, touch, now) = ctx.input(|i| {
+            let any = |f: fn(&egui::Event) -> bool| i.events.iter().any(f);
+            (
+                any(|e| matches!(e, egui::Event::PointerMoved(_))),
+                any(|e| matches!(e, egui::Event::Touch { .. })),
+                i.time,
+            )
+        });
+        if !matches!(self.action, Some(Action::Region(_))) {
+            self.hold = None;
+        }
+        let motion = self.raw_mouse.take();
+        if let (Some(hold), Some(p)) = (&mut self.hold, pointer) {
+            hold.frame(p, moved, motion, now);
+            if let Some(m) = motion {
+                trace(&format!("hold motion={:.0},{:.0} absolute={} push={:.0} crossed={}", m.by.x, m.by.y, m.absolute, hold.push, hold.crossed));
+            }
+            hold.crossed |= touch; // a finger or pen cannot push through
+        }
+        if let Some(hwnd) = self.hwnd {
+            self.raw_mouse.set(hwnd, self.hold.as_ref().is_some_and(Hold::at_edge));
+        }
+        let in_front = self.hwnd.is_some_and(|hwnd| unsafe { GetForegroundWindow() } == hwnd);
+        let b = self.desktop.bounds;
+        self.clip.set(self.held_on().filter(|_| in_front).map(|m| RECT {
+            left: b.left + m.min.x as i32,
+            top: b.top + m.min.y as i32,
+            right: b.left + m.max.x as i32,
+            bottom: b.top + m.max.y as i32,
+        }));
     }
 
     /// Update whatever is being dragged for the pointer at `p`.
@@ -2063,6 +2201,11 @@ impl Overlay {
                         return;
                     }
                 self.drag_moved = true;
+                let (drag, p) = if self.desktop.opened.is_none() {
+                    drag.reach_edges(p, &self.desktop.monitors, self.held_on())
+                } else {
+                    (drag, p)
+                };
                 let mut region = drag.apply(p, mods, bounds);
                 // Ctrl: pull the edges being dragged onto nearby window or monitor edges
                 // (where they were captured: not once the capture is turned).
@@ -3802,6 +3945,7 @@ impl eframe::App for Overlay {
                 self.end_action();
             }
         }
+        self.update_hold(&ctx, hover.map(to_px));
         // Right-click on the rotation handle: back to no turn. Anywhere else it backs
         // out one step, like Esc, but never closes the capture.
         let right_click = ctx.input(|i| i.pointer.button_clicked(egui::PointerButton::Secondary).then(|| i.pointer.interact_pos()).flatten());
@@ -4497,6 +4641,67 @@ mod tests {
         assert_eq!(drag.apply(p, Modifiers::NONE, BOUNDS), rect(400.0, 500.0, 500.0, 550.0));
         assert_eq!(drag.apply(p, SHIFT, BOUNDS), rect(400.0, 500.0, 500.0, 600.0));
         assert_eq!(drag.apply(p, ALT, BOUNDS), rect(400.0, 450.0, 600.0, 550.0));
+    }
+
+    /// A portrait monitor left of a landscape one that starts lower and ends higher.
+    fn uneven_monitors() -> [Rect; 2] {
+        [rect(1440.0, 336.0, 4000.0, 1776.0), rect(0.0, 0.0, 1440.0, 2560.0)]
+    }
+
+    #[test]
+    fn regions_reach_the_edges_of_a_monitor() {
+        let monitors = uneven_monitors();
+        let all = rect(0.0, 0.0, 4000.0, 2560.0);
+        let region = |drag: Drag, p: Pos2, held: Option<Rect>| {
+            let (drag, p) = drag.reach_edges(p, &monitors, held);
+            drag.apply(p, Modifiers::NONE, all)
+        };
+        // The pointer on the last column and row takes them in, held or not.
+        let create = Drag::Create { anchor: Pos2::new(1000.0, 2000.0) };
+        for held in [None, Some(monitors[1])] {
+            assert_eq!(region(create, Pos2::new(1439.0, 2559.0), held), rect(1000.0, 2000.0, 1440.0, 2560.0));
+            assert_eq!(region(create, Pos2::new(1438.0, 2558.0), held), rect(1000.0, 2000.0, 1438.0, 2558.0));
+        }
+        // A whole monitor, dragged from its last pixel back to its first.
+        let back = Drag::Create { anchor: Pos2::new(1439.0, 2559.0) };
+        assert_eq!(region(back, Pos2::ZERO, None), monitors[1]);
+        // Held, a pointer that got away anyway does not take the region with it.
+        assert_eq!(region(create, Pos2::new(1490.0, 2100.0), Some(monitors[1])), rect(1000.0, 2000.0, 1440.0, 2100.0));
+        // Let through, the region spans both.
+        assert_eq!(region(create, Pos2::new(1490.0, 1700.0), None), rect(1000.0, 1700.0, 1490.0, 2000.0));
+    }
+
+    #[test]
+    fn resizing_reaches_the_edge_wherever_the_handle_was_grabbed() {
+        let monitors = uneven_monitors();
+        let all = rect(0.0, 0.0, 4000.0, 2560.0);
+        let orig = rect(1000.0, 2000.0, 1200.0, 2100.0);
+        for off in [-5.0, 0.0, 5.0] {
+            let drag = Drag::Resize { start: Pos2::new(1200.0 + off, 2050.0), orig, hx: 1, hy: 0 };
+            assert_eq!(drag.monitor(&monitors), Some(monitors[1]));
+            let right = |x: f32| {
+                let (drag, p) = drag.reach_edges(Pos2::new(x, 2050.0), &monitors, Some(monitors[1]));
+                drag.apply(p, Modifiers::NONE, all).max.x
+            };
+            assert_eq!(right(1439.0), 1440.0);
+            assert_eq!(right(1300.0), 1300.0 - off);
+            assert!(right(1437.0) <= 1440.0);
+            // A press without movement changes nothing.
+            assert_eq!(right(1200.0 + off), 1200.0);
+        }
+    }
+
+    #[test]
+    fn an_edge_on_the_border_belongs_to_its_own_monitor() {
+        let monitors = uneven_monitors();
+        // The region ends at the border; its handle is grabbed from the other side.
+        let orig = rect(1000.0, 800.0, 1440.0, 1000.0);
+        let drag = Drag::Resize { start: Pos2::new(1443.0, 900.0), orig, hx: 1, hy: 0 };
+        assert_eq!(drag.monitor(&monitors), Some(monitors[1]));
+        // And the same from the left, for a region that starts there.
+        let orig = rect(1440.0, 800.0, 1600.0, 1000.0);
+        let drag = Drag::Resize { start: Pos2::new(1437.0, 900.0), orig, hx: -1, hy: 0 };
+        assert_eq!(drag.monitor(&monitors), Some(monitors[0]));
     }
 
     #[test]

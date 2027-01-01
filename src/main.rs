@@ -13,6 +13,7 @@ mod effects;
 mod emoji;
 mod handoff;
 mod help;
+mod hold;
 mod keys;
 mod hdr;
 mod icons;

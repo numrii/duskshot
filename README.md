@@ -42,6 +42,8 @@ disables Windows' other Win+S shortcuts and doesn't work on every Windows versio
 
 - Drag to select a region; drag the handles to resize. Shift keeps proportions, Alt
   resizes from the centre, arrow keys nudge.
+- With several monitors, a drag stays on the monitor it started on; push the mouse
+  against the edge, where the next monitor touches it, to carry on onto that one.
 - Ctrl+click selects a window; hold Ctrl to snap to window and monitor edges.
   Ctrl+A selects the monitor under the cursor.
 - Enter or Ctrl+C copies, Ctrl+S saves, Esc cancels.
